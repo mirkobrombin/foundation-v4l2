@@ -186,6 +186,91 @@ struct Codec {
     fn Multiplanar(self) bool {
         self.mplane
     }
+
+    // Writes the codec as one line that `ParseCodec` reads back, to hand
+    // a codec found once to another process.
+    fn Text(self) String {
+        var planes = "0"
+        if self.mplane {
+            planes = "1"
+        }
+        codecField(self.Path) + " " + codecField(self.Card) + " " +
+            format.U64(self.Format) + " " + codecField(self.raw) + " " +
+            planes + " " + codecField(self.proxy)
+    }
+}
+
+fn codecField(value String) String {
+    if value == "" return "-"
+    texts.Hex(bytes.FromText(value))
+}
+
+fn fieldText(value String) Option<String> {
+    if value == "-" return .Some("")
+    match texts.FromHex(value) {
+        Ok(data): .Some(texts.Lossy(data))
+        Err(reason): .None
+    }
+}
+
+// Reads a codec written by `Codec.Text`; nothing when the line is not
+// one.
+fn ParseCodec(line String) Option<Codec> {
+    const words = texts.Fields(line)
+    if words.Len() != 6 return .None
+    if words.At(4) != "0" && words.At(4) != "1" return .None
+    const fourcc = match texts.ParseUnsigned(words.At(2), 10, 32) {
+        Ok(found): found
+        Err(reason): {
+            return .None
+        }
+    }
+    const node = match fieldText(words.At(0)) {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    const card = match fieldText(words.At(1)) {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    const raw = match fieldText(words.At(3)) {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    const proxy = match fieldText(words.At(5)) {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    if node == "" return .None
+    .Some(Codec {
+        Path = node
+        Card = card
+        Format = fourcc
+        raw = raw
+        mplane = words.At(4) == "1"
+        proxy = proxy
+    })
+}
+
+// Names the program that reaches codecs behind a vendor V4L2 library.
+fn DefaultHelper() String {
+    "/usr/libexec/sinty-v4l2-proxy"
+}
+
+// Lists the nodes the helper serves, encoder first.
+fn ProxyNodes() own collections.Queue<String> {
+    var out = collections.NewQueue<String>()
+    out.Enqueue("/dev/v4l2-nvenc")
+    out.Enqueue("/dev/v4l2-nvdec")
+    out
 }
 
 fn copyCodec(codec Codec) Codec {

@@ -251,3 +251,45 @@ test "NV12 keeps a picture close to its colours" {
         Err(reason): expect(reason == TooSmall())
     }
 }
+
+test "a codec read back from its text is the same codec" {
+    var proxied = plainCodec("/dev/v4l2 nvenc", "/usr/libexec/helper")
+    proxied.Card = "NVIDIA Encoder"
+    proxied.Format = H264()
+    proxied.raw = " NV12 XR24 "
+    proxied.mplane = true
+    var found = false
+    match ParseCodec(proxied.Text()) {
+        Some(back): {
+            found = true
+            expect(back.Path == "/dev/v4l2 nvenc")
+            expect(back.Card == "NVIDIA Encoder")
+            expect(back.Format == H264())
+            expect(back.raw == " NV12 XR24 ")
+            expect(back.Multiplanar())
+            expect(back.Relayed())
+        }
+        None: {}
+    }
+    expect(found)
+    const plain = plainCodec("/dev/video11", "")
+    match ParseCodec(plain.Text()) {
+        Some(back): {
+            expect(back.Card == "")
+            expect(!back.Relayed())
+            expect(!back.Multiplanar())
+        }
+        None: expect(false)
+    }
+    expect(!parses(""))
+    expect(!parses("- - 1 - 0 -"))
+    expect(!parses("zz - 1 - 0 -"))
+    expect(!parses("2f - 1 - 2 -"))
+}
+
+fn parses(line String) bool {
+    match ParseCodec(line) {
+        Some(found): true
+        None: false
+    }
+}

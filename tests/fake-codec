@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""A codec helper that answers the helper protocol with an emulated
+memory-to-memory codec, for tests. The node it is asked to open holds its
+settings as JSON: "role" ("encoder" or "decoder"), "mplane", "raw" (the
+raw fourccs it offers, best first) and "log" (a file every request is
+appended to, unless FAKE_CODEC_LOG names another)."""
+
+import json
+import os
+import struct
+import sys
+import zlib
+
+OPEN, IOCTL, MMAP, WRITE, READ, POLL, CLOSE, UNMAP = range(1, 9)
+QUERYCAP, ENUM_FMT, G_FMT, S_FMT = 0x80685600, 0xC0405602, 0xC0D05604, 0xC0D05605
+REQBUFS, QUERYBUF, QBUF, DQBUF = 0xC0145608, 0xC0585609, 0xC058560F, 0xC0585611
+STREAMON, STREAMOFF, DQEVENT, SUBSCRIBE = 0x40045612, 0x40045613, 0x80885659, 0x4020565A
+S_SELECTION = 0xC040565F
+EAGAIN, EINVAL, ENOENT = 11, 22, 2
+CODED = struct.unpack("<I", b"FWHT")[0]
+
+
+def fourcc(name):
+    return struct.unpack("<I", name.encode())[0]
+
+
+NV12, NM12, XR24 = fourcc("NV12"), fourcc("NM12"), fourcc("XR24")
+
+stdin = sys.stdin.buffer
+stdout = sys.stdout.buffer
+log = None
+
+
+def note(*parts):
+    if log:
+        log.write(" ".join(str(p) for p in parts) + "\n")
+        log.flush()
+
+
+def take(n):
+    data = b""
+    while len(data) < n:
+        part = stdin.read(n - len(data))
+        if not part:
+            sys.exit(0)
+        data += part
+    return data
+
+
+def word():
+    return struct.unpack("<I", take(4))[0]
+
+
+def answer(data):
+    stdout.write(data)
+    stdout.flush()
+
+
+def u32(b, at):
+    return struct.unpack_from("<I", b, at)[0]
+
+
+def put32(b, at, v):
+    struct.pack_into("<I", b, at, v & 0xFFFFFFFF)
+
+
+def clamp(v):
+    return 0 if v < 0 else 255 if v > 255 else v
+
+
+def to_nv12(pix, w, h, stride, luma, ls, chroma, cs):
+    for y in range(h):
+        for x in range(w):
+            o = y * stride + x * 4
+            b, g, r = pix[o], pix[o + 1], pix[o + 2]
+            luma[y * ls + x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) & 255
+    for y in range(0, h, 2):
+        for x in range(0, w, 2):
+            r = g = b = n = 0
+            for dy in range(2):
+                for dx in range(2):
+                    if y + dy < h and x + dx < w:
+                        o = (y + dy) * stride + (x + dx) * 4
+                        b += pix[o]
+                        g += pix[o + 1]
+                        r += pix[o + 2]
+                        n += 1
+            r, g, b = r // n, g // n, b // n
+            at = (y // 2) * cs + x
+            chroma[at] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) & 255
+            chroma[at + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) & 255
+
+
+def from_nv12(luma, ls, chroma, cs, w, h):
+    out = bytearray(w * h * 4)
+    for y in range(h):
+        for x in range(w):
+            c = luma[y * ls + x] - 16
+            o = (y // 2) * cs + (x // 2) * 2
+            u, v = chroma[o] - 128, chroma[o + 1] - 128
+            p = (y * w + x) * 4
+            out[p] = clamp((298 * c + 516 * u + 128) >> 8)
+            out[p + 1] = clamp((298 * c - 100 * u - 208 * v + 128) >> 8)
+            out[p + 2] = clamp((298 * c + 409 * v + 128) >> 8)
+            out[p + 3] = 255
+    return out
+
+
+class Queue:
+    def __init__(self, kind):
+        self.kind = kind
+        self.fmt = None
+        self.bufs = []
+        self.on = False
+
+
+class Device:
+    def __init__(self, settings):
+        self.encoder = settings["role"] == "encoder"
+        self.mplane = settings["mplane"]
+        self.raw = [fourcc(n) for n in settings["raw"]]
+        out, cap = (10, 9) if self.mplane else (2, 1)
+        self.queues = {out: Queue(out), cap: Queue(cap)}
+        self.out, self.cap = out, cap
+        self.crop = None
+        self.events = 0
+        self.pending = []
+        self.source = None
+        self.memory = {}
+
+    def formats(self, kind):
+        coded = [CODED]
+        if self.encoder:
+            return self.raw if kind == self.out else coded
+        return coded if kind == self.out else self.raw
+
+    def layout(self, kind, w, h, fmt, size):
+        if fmt == CODED:
+            return [(max(size, 4096), 0)]
+        W, H = (w + 31) // 32 * 32, (h + 15) // 16 * 16
+        if fmt == XR24:
+            return [(W * 4 * H, W * 4)]
+        if fmt == NM12:
+            return [(W * H, W), (W * ((H + 1) // 2), W)]
+        return [(W * H + W * ((H + 1) // 2), W)]
+
+    def set_format(self, arg, get):
+        kind = u32(arg, 0)
+        q = self.queues.get(kind)
+        if q is None:
+            return EINVAL
+        if get:
+            if q.fmt is None:
+                if self.encoder or kind == self.out or self.source is None:
+                    return EINVAL
+                w, h = self.source
+                q.fmt = (w, h, self.raw[0], self.layout(kind, w, h, self.raw[0], 0))
+        else:
+            w, h, fmt = u32(arg, 8), u32(arg, 12), u32(arg, 16)
+            if fmt not in self.formats(kind):
+                fmt = self.formats(kind)[0]
+            size = u32(arg, 28)
+            planes = self.layout(kind, w, h, fmt, size)
+            if fmt != CODED:
+                w, h = (w + 31) // 32 * 32, (h + 15) // 16 * 16
+            q.fmt = (w, h, fmt, planes)
+        w, h, fmt, planes = q.fmt
+        for i in range(8, len(arg)):
+            if i >= 8:
+                arg[i] = 0
+        put32(arg, 8, w)
+        put32(arg, 12, h)
+        put32(arg, 16, fmt)
+        put32(arg, 20, 1)
+        if self.mplane:
+            for i, (size, stride) in enumerate(planes):
+                put32(arg, 28 + i * 20, size)
+                put32(arg, 32 + i * 20, stride)
+            arg[188] = len(planes)
+        else:
+            put32(arg, 24, planes[0][1])
+            put32(arg, 28, planes[0][0])
+        return 0
+
+    def offset(self, kind, index, plane):
+        return (kind << 20) | (index << 12) | (plane << 8)
+
+    def request(self, arg):
+        count, kind = u32(arg, 0), u32(arg, 4)
+        q = self.queues.get(kind)
+        if q is None or (count and q.fmt is None):
+            return EINVAL
+        for b in q.bufs:
+            for p in range(len(b["planes"])):
+                self.memory.pop(self.offset(kind, b["index"], p), None)
+        q.bufs = []
+        for i in range(count):
+            planes = [bytearray(size) for size, _ in q.fmt[3]]
+            q.bufs.append({"index": i, "planes": planes, "used": [0] * len(planes),
+                           "state": "idle"})
+            for p, mem in enumerate(planes):
+                self.memory[self.offset(kind, i, p)] = mem
+        put32(arg, 0, count)
+        return 0
+
+    def buffer(self, arg):
+        kind, index = u32(arg, 4), u32(arg, 0)
+        q = self.queues.get(kind)
+        if q is None or index >= len(q.bufs):
+            return None, None
+        return q, q.bufs[index]
+
+    def describe(self, arg, planes, q, b):
+        put32(arg, 0, b["index"])
+        put32(arg, 4, q.kind)
+        put32(arg, 60, 1)
+        if self.mplane:
+            put32(arg, 72, len(b["planes"]))
+            for p, mem in enumerate(b["planes"]):
+                if (p + 1) * 64 <= len(planes):
+                    put32(planes, p * 64, b["used"][p])
+                    put32(planes, p * 64 + 4, len(mem))
+                    put32(planes, p * 64 + 8, self.offset(q.kind, b["index"], p))
+        else:
+            put32(arg, 8, b["used"][0])
+            put32(arg, 64, self.offset(q.kind, b["index"], 0))
+            put32(arg, 72, len(b["planes"][0]))
+
+    def queue(self, arg, planes):
+        q, b = self.buffer(arg)
+        if b is None or b["state"] != "idle":
+            return EINVAL
+        if self.mplane:
+            b["used"] = [u32(planes, p * 64) for p in range(len(b["planes"]))]
+        else:
+            b["used"] = [u32(arg, 8)]
+        b["state"] = "queued"
+        self.run()
+        return 0
+
+    def dequeue(self, arg, planes):
+        kind = u32(arg, 4)
+        q = self.queues.get(kind)
+        if q is None:
+            return EINVAL
+        for b in q.bufs:
+            if b["state"] == "done":
+                b["state"] = "idle"
+                self.describe(arg, planes, q, b)
+                return 0
+        return EAGAIN
+
+    def picture(self, b, fmt):
+        """Returns the cropped picture of an output buffer as packed NV12."""
+        w, h = self.crop if self.crop else fmt[:2]
+        planes = fmt[3]
+        mem = b["planes"]
+        luma = bytearray(w * h)
+        chroma = bytearray(((w + 1) // 2 * 2) * ((h + 1) // 2))
+        cs = (w + 1) // 2 * 2
+        if fmt[2] == XR24:
+            to_nv12(mem[0], w, h, planes[0][1], luma, w, chroma, cs)
+            return w, h, bytes(luma) + bytes(chroma)
+        stride = planes[0][1]
+        if fmt[2] == NM12:
+            lp, cp, cstride = mem[0], mem[1], planes[1][1]
+        else:
+            lp, cp, cstride = mem[0], mem[0][stride * fmt[1]:], stride
+        for y in range(h):
+            luma[y * w:(y + 1) * w] = lp[y * stride:y * stride + w]
+        for y in range((h + 1) // 2):
+            chroma[y * cs:(y + 1) * cs] = cp[y * cstride:y * cstride + cs]
+        return w, h, bytes(luma) + bytes(chroma)
+
+    def store(self, b, fmt, w, h, nv12):
+        """Writes a packed NV12 picture into a capture buffer."""
+        planes = fmt[3]
+        mem = b["planes"]
+        cs = (w + 1) // 2 * 2
+        luma, chroma = nv12[:w * h], nv12[w * h:]
+        if fmt[2] == XR24:
+            stride = planes[0][1]
+            pix = from_nv12(luma, w, chroma, cs, w, h)
+            for y in range(h):
+                mem[0][y * stride:y * stride + w * 4] = pix[y * w * 4:(y + 1) * w * 4]
+            b["used"] = [stride * fmt[1]]
+            return
+        stride = planes[0][1]
+        if fmt[2] == NM12:
+            lp, cp, cstride = mem[0], mem[1], planes[1][1]
+        else:
+            lp, cstride = mem[0], stride
+            cp = None
+        for y in range(h):
+            lp[y * stride:y * stride + w] = luma[y * w:(y + 1) * w]
+        for y in range((h + 1) // 2):
+            row = chroma[y * cs:(y + 1) * cs]
+            if cp is None:
+                at = stride * fmt[1] + y * cstride
+                lp[at:at + cs] = row
+            else:
+                cp[y * cstride:y * cstride + cs] = row
+        b["used"] = [len(m) for m in mem]
+
+    def run(self):
+        out, cap = self.queues[self.out], self.queues[self.cap]
+        if not out.on:
+            return
+        for b in out.bufs:
+            if b["state"] != "queued":
+                continue
+            if self.encoder:
+                if not cap.on:
+                    return
+                free = [c for c in cap.bufs if c["state"] == "queued"]
+                if not free:
+                    return
+                w, h, pix = self.picture(b, out.fmt)
+                coded = struct.pack("<4sII", b"FAKE", w, h) + zlib.compress(bytes(pix))
+                c = free[0]
+                if len(coded) > len(c["planes"][0]):
+                    sys.exit(2)
+                c["planes"][0][:len(coded)] = coded
+                c["used"] = [len(coded)]
+                c["state"] = "done"
+                b["state"] = "done"
+                continue
+            data = bytes(b["planes"][0][:b["used"][0]])
+            magic, w, h = struct.unpack_from("<4sII", data, 0)
+            if self.source != (w, h) and not self.pending:
+                self.source = (w, h)
+                cap.fmt = None
+                self.events += 1
+            self.pending.append((w, h, zlib.decompress(data[12:])))
+            b["state"] = "done"
+        if self.encoder or not cap.on or cap.fmt is None:
+            return
+        while self.pending:
+            free = [c for c in cap.bufs if c["state"] == "queued"]
+            if not free:
+                return
+            w, h, pix = self.pending.pop(0)
+            fw, fh = cap.fmt[:2]
+            w, h = min(w, fw), min(h, fh)
+            self.store(free[0], cap.fmt, w, h, pix)
+            free[0]["state"] = "done"
+
+    def stream(self, arg, on):
+        q = self.queues.get(u32(arg, 0))
+        if q is None:
+            return EINVAL
+        q.on = on
+        if not on:
+            for b in q.bufs:
+                b["state"] = "idle"
+        self.run()
+        return 0
+
+    def ioctl(self, req, arg, planes):
+        if req == QUERYCAP:
+            name = b"fake codec"
+            arg[16:16 + len(name)] = name
+            put32(arg, 84, 0x80000000 | 0x04000000 | 0x00004000 | 0x00008000)
+            put32(arg, 88, 0x04000000 | (0x00004000 if self.mplane else 0x00008000))
+            return 0
+        if req == ENUM_FMT:
+            index, kind = u32(arg, 0), u32(arg, 4)
+            if kind not in self.queues:
+                return EINVAL
+            offered = self.formats(kind)
+            if index >= len(offered):
+                return EINVAL
+            put32(arg, 44, offered[index])
+            return 0
+        if req in (G_FMT, S_FMT):
+            return self.set_format(arg, req == G_FMT)
+        if req == S_SELECTION:
+            self.crop = (u32(arg, 20), u32(arg, 24))
+            return 0
+        if req == REQBUFS:
+            return self.request(arg)
+        if req == QUERYBUF:
+            q, b = self.buffer(arg)
+            if b is None:
+                return EINVAL
+            self.describe(arg, planes, q, b)
+            return 0
+        if req == QBUF:
+            return self.queue(arg, planes)
+        if req == DQBUF:
+            return self.dequeue(arg, planes)
+        if req in (STREAMON, STREAMOFF):
+            return self.stream(arg, req == STREAMON)
+        if req == SUBSCRIBE:
+            return 0
+        if req == DQEVENT:
+            if not self.events:
+                return ENOENT
+            self.events -= 1
+            put32(arg, 0, 5)
+            return 0
+        return EINVAL
+
+    def poll(self, events):
+        rev = 0
+        if events & 1 and any(b["state"] == "done" for b in self.queues[self.cap].bufs):
+            rev |= 1
+        if events & 4 and any(b["state"] == "done" for b in self.queues[self.out].bufs):
+            rev |= 4
+        if events & 2 and self.events:
+            rev |= 2
+        return rev
+
+
+def shown(req, arg, mplane):
+    data = bytearray(arg)
+    if req in (QBUF, DQBUF, QUERYBUF) and mplane and len(data) >= 72:
+        data[64:72] = bytes(8)
+    return data.hex()
+
+
+def main():
+    global log
+    device = None
+    while True:
+        op = word()
+        if op == OPEN:
+            path = take(word()).decode()
+            try:
+                settings = json.load(open(path))
+            except (OSError, ValueError):
+                answer(struct.pack("<I", ENOENT))
+                continue
+            log = open(os.environ.get("FAKE_CODEC_LOG", settings["log"]), "a")
+            device = Device(settings)
+            note("open", os.path.basename(path))
+            answer(struct.pack("<I", 0))
+        elif op == IOCTL:
+            req = struct.unpack("<Q", take(8))[0]
+            arg = bytearray(take(word()))
+            planes = bytearray(take(word()))
+            note("ioctl", hex(req), shown(req, arg, device.mplane), planes.hex())
+            code = device.ioctl(req, arg, planes)
+            note(" =", code, shown(req, arg, device.mplane), planes.hex())
+            answer(struct.pack("<I", code) + bytes(arg) + bytes(planes))
+        elif op == MMAP:
+            offset, length = word(), word()
+            ok = offset in device.memory and len(device.memory[offset]) == length
+            note("mmap", offset, length, ok)
+            answer(struct.pack("<I", 0 if ok else EINVAL))
+        elif op == UNMAP:
+            note("unmap", word())
+            answer(struct.pack("<I", 0))
+        elif op == WRITE:
+            offset, n = word(), word()
+            data = take(n)
+            mem = device.memory.get(offset)
+            note("write", offset, n, zlib.crc32(data))
+            if mem is None or n > len(mem):
+                answer(struct.pack("<I", EINVAL))
+                continue
+            mem[:n] = data
+            answer(struct.pack("<I", 0))
+        elif op == READ:
+            offset, n = word(), word()
+            mem = device.memory.get(offset)
+            note("read", offset, n)
+            if mem is None or n > len(mem):
+                answer(struct.pack("<I", EINVAL))
+                continue
+            answer(struct.pack("<I", 0) + bytes(mem[:n]))
+        elif op == POLL:
+            events, ms = word(), struct.unpack("<i", take(4))[0]
+            rev = device.poll(events)
+            note("poll", events, ms, rev)
+            answer(struct.pack("<I", rev))
+        elif op == CLOSE:
+            note("close")
+            answer(struct.pack("<I", 0))
+            sys.exit(0)
+        else:
+            sys.exit(1)
+
+
+main()

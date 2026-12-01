@@ -1,0 +1,263 @@
+package v4l2
+
+import std.bytes
+
+// A hardware encoder taking pictures of one size.
+struct Encoder {
+    device own device
+    w u64
+    h u64
+
+    fn setup(&self, codec Codec, raw u64) Result<void, String> {
+        const captureType = self.device.captureLine.Type
+        const coded = pictureFormat(
+            self.w,
+            self.h,
+            codec.Format,
+            1,
+            self.w * self.h * 2
+        )
+        const cp = match self.device.SetFormat(captureType, coded, false) {
+            Ok(found): found
+            Err(reason): {
+                return .Err(BadFormat())
+            }
+        }
+        if cp.Format != codec.Format return .Err(BadFormat())
+        var planes u64 = 1
+        if raw == NV12M() {
+            planes = 2
+        }
+        const outType = self.device.outLine.Type
+        const picture = pictureFormat(self.w, self.h, raw, planes, 0)
+        const op = match self.device.SetFormat(outType, picture, false) {
+            Ok(found): found
+            Err(reason): {
+                return .Err(BadFormat())
+            }
+        }
+        if op.Format != raw return .Err(BadFormat())
+        if op.W < self.w || op.H < self.h return .Err(BadFormat())
+        self.device.captureLine.Pix = cp
+        self.device.outLine.Pix = op
+        if op.W != self.w || op.H != self.h {
+            self.device.Crop(self.w, self.h)
+        }
+        match self.device.Request(.Out, 2) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        match self.device.Request(.Capture, 4) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        var index u64 = 0
+        while index < self.device.captureLine.Count {
+            match self.device.QueueBuffer(.Capture, index, noneUsed()) {
+                Ok: {}
+                Err(reason): {
+                    return .Err(reason)
+                }
+            }
+            index += 1
+        }
+        match self.device.Stream(.Out, true) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        self.device.Stream(.Capture, true)
+    }
+
+    // Returns the fourcc of the coded format.
+    fn Format(self) u64 {
+        self.device.captureLine.Pix.Format
+    }
+
+    // Encodes one picture, blue first, rows `stride` bytes apart, and
+    // returns the coded frame, or nothing while the codec holds it back.
+    fn Encode(
+        &self,
+        pix bytes.Bytes,
+        stride u64
+    ) Result<own bytes.Bytes, String> {
+        const index = match self.device.Free(.Out) {
+            Some(found): found
+            None: {
+                return .Err("the codec stopped taking frames")
+            }
+        }
+        const amounts = match self.fill(index, pix, stride) {
+            Ok(found): found
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        match self.device.QueueBuffer(.Out, index, amounts) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        var coded = bytes.FromText("")
+        var patience i32 = 1000
+        while true {
+            if (self.device.Wait(1, patience) & 1) == 0 break
+            var got = false
+            while true {
+                const taken = match self.device.Dequeue(.Capture) {
+                    Ok(found): found
+                    Err(reason): {
+                        break
+                    }
+                }
+                got = true
+                const captureType = self.device.captureLine.Type
+                match self.device.PlaneBytes(captureType, taken.Index, 0) {
+                    Some(data): {
+                        coded = joined(
+                            coded,
+                            sliceOf(data, 0, taken.Used.First)
+                        )
+                    }
+                    None: {}
+                }
+                match self.device.QueueBuffer(
+                    .Capture,
+                    taken.Index,
+                    noneUsed()
+                ) {
+                    Ok: {}
+                    Err(reason): {
+                        return .Err(reason)
+                    }
+                }
+            }
+            if got break
+            patience = 100
+        }
+        .Ok(coded)
+    }
+
+    fn fill(
+        &self,
+        index u64,
+        pix bytes.Bytes,
+        stride u64
+    ) Result<used, String> {
+        const p = self.device.outLine.Pix
+        const kind = self.device.outLine.Type
+        const first = match self.device.PlaneBytes(kind, index, 0) {
+            Some(found): found
+            None: {
+                return .Err(TooSmall())
+            }
+        }
+        if p.Format == XR24() {
+            const rows = match copyRows(
+                first,
+                p.Stride0,
+                pix,
+                stride,
+                self.w * 4,
+                self.h
+            ) {
+                Ok(found): found
+                Err(reason): {
+                    return .Err(reason)
+                }
+            }
+            self.device.SetPlane(kind, index, 0, rows)
+            return .Ok(oneUsed(p.Stride0 * p.H))
+        }
+        if p.Format == NV12M() {
+            const second = match self.device.PlaneBytes(kind, index, 1) {
+                Some(found): found
+                None: {
+                    return .Err(TooSmall())
+                }
+            }
+            const converted = match ToNV12(
+                first,
+                p.Stride0,
+                second,
+                p.Stride1,
+                pix,
+                stride,
+                self.w,
+                self.h
+            ) {
+                Ok(found): found
+                Err(reason): {
+                    return .Err(reason)
+                }
+            }
+            self.device.SetPlane(kind, index, 0, converted.Luma)
+            self.device.SetPlane(kind, index, 1, converted.Chroma)
+            return .Ok(twoUsed(p.Stride0 * p.H, p.Stride1 * ((p.H + 1) / 2)))
+        }
+        const lumaSize = p.Stride0 * p.H
+        const converted = match ToNV12(
+            sliceOf(first, 0, lumaSize),
+            p.Stride0,
+            sliceOf(first, lumaSize, lengthOf(first)),
+            p.Stride0,
+            pix,
+            stride,
+            self.w,
+            self.h
+        ) {
+            Ok(found): found
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        self.device.SetPlane(
+            kind,
+            index,
+            0,
+            joined(converted.Luma, converted.Chroma)
+        )
+        .Ok(oneUsed(lumaSize + p.Stride0 * ((p.H + 1) / 2)))
+    }
+
+    // Stops the codec and releases it.
+    fn Close(&self) void {
+        self.device.Close()
+    }
+}
+
+// Opens an encoder for pictures of `w` by `h` pixels, fed in the first
+// raw format the codec takes among NV12, NV12M and XR24.
+fn NewEncoder(codec Codec, w u64, h u64) Result<own Encoder, String> {
+    NewEncoderFor(codec, w, h, pickRaw(codec.raw))
+}
+
+// Opens an encoder fed in a given raw format.
+fn NewEncoderFor(
+    codec Codec,
+    w u64,
+    h u64,
+    raw u64
+) Result<own Encoder, String> {
+    if raw == 0 return .Err(BadFormat())
+    const opened = match openDevice(codec) {
+        Ok(found): found
+        Err(reason): {
+            return .Err(reason)
+        }
+    }
+    var encoder = own Encoder { device = opened w = w h = h }
+    match encoder.setup(codec, raw) {
+        Ok: .Ok(encoder)
+        Err(reason): {
+            encoder.Close()
+            .Err(reason)
+        }
+    }
+}

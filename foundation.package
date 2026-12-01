@@ -1,0 +1,12 @@
+format foundation.package/v1
+name v4l2
+version 0.1.0
+language 1
+fcs strict
+source src
+test_source tests
+native_source native/v4l2.c target linux
+foreign c v4l2-native 0.1.0 path native abi c/v1
+dependency linux ^0.1.39 registry foundation
+dependency texts ^0.1.10 registry foundation
+dependency gofiles ^0.1.2 registry foundation

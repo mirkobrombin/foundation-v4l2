@@ -1,0 +1,430 @@
+package v4l2
+
+import std.bytes
+import std.collections
+import std.format
+import std.fs
+import std.text
+import std.path
+import gofiles
+import texts
+
+fn queryCapability() u64 {
+    2154321408
+}
+
+fn enumerateFormat() u64 {
+    3225441794
+}
+
+fn getFormatRequest() u64 {
+    3234878980
+}
+
+fn setFormatRequest() u64 {
+    3234878981
+}
+
+fn requestBuffers() u64 {
+    3222558216
+}
+
+fn queryBuffer() u64 {
+    3227014665
+}
+
+fn queueRequest() u64 {
+    3227014671
+}
+
+fn dequeueRequest() u64 {
+    3227014673
+}
+
+fn streamOn() u64 {
+    1074026002
+}
+
+fn streamOff() u64 {
+    1074026003
+}
+
+fn dequeueEvent() u64 {
+    2156418649
+}
+
+fn subscribeEvent() u64 {
+    1075861082
+}
+
+fn selectionRequest() u64 {
+    3225441887
+}
+
+fn formatSize() u64 {
+    208
+}
+
+fn bufferSize() u64 {
+    88
+}
+
+// Packs four characters into a fourcc, the first in the lowest byte.
+fn Fourcc(name String) u64 {
+    var value u64 = 0
+    var index u64 = 0
+    while index < 4 {
+        const code = match text.ByteAt(name, index) {
+            Ok(found): found
+            Err(error): 0
+        }
+        value = value | (code << (index * 8))
+        index += 1
+    }
+    value
+}
+
+// Returns the four characters of a fourcc.
+fn Name(fourcc u64) String {
+    var bytesOf = newRecord(4)
+    bytesOf.Put32(0, fourcc)
+    texts.Lossy(bytesOf.Finish())
+}
+
+// Returns the fourcc of H.264.
+fn H264() u64 {
+    875967048
+}
+
+// Returns the fourcc of HEVC.
+fn HEVC() u64 {
+    1129727304
+}
+
+// Returns the fourcc of VP8.
+fn VP8() u64 {
+    808996950
+}
+
+// Returns the fourcc of FWHT, the format of the kernel's test codec.
+fn FWHT() u64 {
+    1414027078
+}
+
+// Returns the fourcc of 32-bit pixels, blue first, the fourth byte unused.
+fn XR24() u64 {
+    875713112
+}
+
+// Returns the fourcc of NV12 in one memory plane.
+fn NV12() u64 {
+    842094158
+}
+
+// Returns the fourcc of NV12 in two memory planes.
+fn NV12M() u64 {
+    842091854
+}
+
+// Lists the coded formats this package uses, best first.
+fn Coded() own collections.Queue<u64> {
+    var out = collections.NewQueue<u64>()
+    out.Enqueue(H264())
+    out.Enqueue(HEVC())
+    out.Enqueue(VP8())
+    out.Enqueue(FWHT())
+    out
+}
+
+fn decodable() own collections.Queue<u64> {
+    var out = collections.NewQueue<u64>()
+    out.Enqueue(NV12())
+    out.Enqueue(NV12M())
+    out.Enqueue(XR24())
+    out
+}
+
+// Returns why a codec was not used: no codec for this format.
+fn NoDevice() String {
+    "no hardware codec for this format"
+}
+
+// Returns why a codec was given up: it refused the picture format.
+fn BadFormat() String {
+    "the codec refused the picture format"
+}
+
+// Returns why a frame was refused: it is larger than a codec buffer.
+fn TooBig() String {
+    "the coded frame does not fit the codec buffer"
+}
+
+// A memory-to-memory codec that turns raw pictures into one coded
+// format, or one coded format into raw pictures.
+struct Codec {
+    // Names the device node.
+    Path String
+    // Holds the name the driver gives the device.
+    Card String
+    // Holds the fourcc of the coded format.
+    Format u64
+    raw String
+    mplane bool
+    proxy String
+
+    fn open(self) Result<own backend, i32> {
+        if self.proxy != "" return openRelayed(self.proxy, self.Path)
+        openNative(self.Path)
+    }
+
+    // Tells whether the codec is reached through a helper program.
+    fn Relayed(self) bool {
+        self.proxy != ""
+    }
+
+    // Tells whether the codec uses multi-planar buffers.
+    fn Multiplanar(self) bool {
+        self.mplane
+    }
+}
+
+fn copyCodec(codec Codec) Codec {
+    Codec {
+        Path = text.Copy(codec.Path)
+        Card = text.Copy(codec.Card)
+        Format = codec.Format
+        raw = text.Copy(codec.raw)
+        mplane = codec.mplane
+        proxy = text.Copy(codec.proxy)
+    }
+}
+
+fn plainCodec(node String, proxy String) Codec {
+    Codec {
+        Path = text.Copy(node)
+        Card = ""
+        Format = 0
+        raw = ""
+        mplane = false
+        proxy = text.Copy(proxy)
+    }
+}
+
+fn formatsOf(&opened backend, kind u64) String {
+    var out = " "
+    var index u64 = 0
+    while index < 64 {
+        var d = newRecord(64)
+        d.Put32(0, index)
+        d.Put32(4, kind)
+        const done = opened.control(
+            enumerateFormat(),
+            d.Finish(),
+            bytes.FromText("")
+        )
+        if done.Code != 0 break
+        out = out + format.U64(u32At(done.Arg, 44)) + " "
+        index += 1
+    }
+    out
+}
+
+struct probed {
+    Card String
+    Mplane bool
+}
+
+fn probe(&opened backend) Option<probed> {
+    const done = opened.control(
+        queryCapability(),
+        zeros(104),
+        bytes.FromText("")
+    )
+    if done.Code != 0 return .None
+    var caps = u32At(done.Arg, 84)
+    if (caps & 2147483648) != 0 {
+        caps = u32At(done.Arg, 88)
+    }
+    if (caps & 67108864) == 0 || (caps & 49152) == 0 return .None
+    .Some(probed { Card = cText(
+            done.Arg,
+            16,
+            48
+        ) Mplane = (caps & 16384) != 0 })
+}
+
+fn codecsAt(codec Codec, encoder bool) own collections.Queue<Codec> {
+    var out = collections.NewQueue<Codec>()
+    var opened = match codec.open() {
+        Ok(found): found
+        Err(code): {
+            return out
+        }
+    }
+    const found = match probe(&opened) {
+        Some(value): value
+        None: {
+            opened.Close()
+            return out
+        }
+    }
+    var captureType u64 = 1
+    var outType u64 = 2
+    if found.Mplane {
+        captureType = 9
+        outType = 10
+    }
+    var codedType = outType
+    var rawType = captureType
+    if encoder {
+        codedType = captureType
+        rawType = outType
+    }
+    const coded = formatsOf(&opened, codedType)
+    const raw = formatsOf(&opened, rawType)
+    opened.Close()
+    const usable = listed(raw, XR24()) || listed(raw, NV12()) ||
+        listed(raw, NV12M())
+    if !usable return out
+    var formats = Coded()
+    while formats.Len() > 0 {
+        const next = match formats.Dequeue() {
+            Some(value): value
+            None: 0
+        }
+        if listed(coded, next) && !listed(raw, next) {
+            out.Enqueue(Codec {
+                Path = text.Copy(codec.Path)
+                Card = text.Copy(found.Card)
+                Format = next
+                raw = text.Copy(raw)
+                mplane = found.Mplane
+                proxy = text.Copy(codec.proxy)
+            })
+        }
+    }
+    out
+}
+
+fn moveAll(&from collections.Queue<Codec>, &to collections.Queue<Codec>) void {
+    while from.Len() > 0 {
+        match from.Dequeue() {
+            Some(found): to.Enqueue($found)
+            None: {}
+        }
+    }
+}
+
+fn sorted(&list collections.Queue<Codec>) own collections.Queue<Codec> {
+    var out = collections.NewQueue<Codec>()
+    var formats = Coded()
+    while formats.Len() > 0 {
+        const next = match formats.Dequeue() {
+            Some(value): value
+            None: 0
+        }
+        var count = list.Len()
+        while count > 0 {
+            count -= 1
+            match list.Dequeue() {
+                Some(found): {
+                    if found.Format == next {
+                        out.Enqueue($found)
+                    } else {
+                        list.Enqueue($found)
+                    }
+                }
+                None: {}
+            }
+        }
+    }
+    moveAll(&list, &out)
+    out
+}
+
+// Finds the codecs among the `video` nodes of a directory, encoders when
+// `encoder` is set and decoders otherwise, one entry per coded format,
+// best format first.
+fn Find(dir String, encoder bool) own collections.Queue<Codec> {
+    const names = gofiles.SortedNames(dir)
+    var longest u64 = 0
+    var index = 0
+    while index < names.Len() {
+        longest = larger(longest, text.ByteLen(names.At(index)))
+        index += 1
+    }
+    var out = collections.NewQueue<Codec>()
+    var size u64 = 0
+    while size <= longest {
+        index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if text.ByteLen(name) != size continue
+            if !text.StartsWith(name, "video") continue
+            var found = codecsAt(plainCodec(path.Join(dir, name), ""), encoder)
+            moveAll(&found, &out)
+        }
+        size += 1
+    }
+    sorted(&out)
+}
+
+// Finds the codecs of a directory and, when `helper` is given, the ones
+// it reaches at `nodes`, those after the others.
+fn FindAll(
+    dir String,
+    helper String,
+    &nodes collections.Queue<String>,
+    encoder bool
+) own collections.Queue<Codec> {
+    var out = Find(dir, encoder)
+    if helper != "" {
+        var behind = FindProxy(helper, &nodes, encoder)
+        moveAll(&behind, &out)
+    }
+    out
+}
+
+fn present(where String) bool {
+    match fs.Exists(where) {
+        Ok(found): found
+        Err(error): false
+    }
+}
+
+// Finds the codecs that `helper` reaches at the given nodes, or none
+// when the helper is not installed.
+fn FindProxy(
+    helper String,
+    &paths collections.Queue<String>,
+    encoder bool
+) own collections.Queue<Codec> {
+    var out = collections.NewQueue<Codec>()
+    if !present(helper) return out
+    var count = paths.Len()
+    while count > 0 {
+        count -= 1
+        const next = match paths.Dequeue() {
+            Some(value): value
+            None: ""
+        }
+        paths.Enqueue(text.Copy(next))
+        if !present(next) continue
+        var found = codecsAt(plainCodec(next, helper), encoder)
+        moveAll(&found, &out)
+    }
+    sorted(&out)
+}
+
+fn pickRaw(raw String) u64 {
+    var formats = decodable()
+    while formats.Len() > 0 {
+        const next = match formats.Dequeue() {
+            Some(value): value
+            None: 0
+        }
+        if listed(raw, next) return next
+    }
+    0
+}

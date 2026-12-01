@@ -1,0 +1,153 @@
+package v4l2
+
+import std.bytes
+import std.format
+import std.text
+import texts
+
+// A zero-filled structure being filled in for a request.
+struct record {
+    builder own bytes.Builder
+
+    fn Put8(&self, at u64, value u64) void {
+        match self.builder.SetByte(at, value & 255) {
+            Ok: {}
+            // A byte outside the record has nowhere to go.
+            Err(error): {}
+        }
+    }
+
+    fn Put32(&self, at u64, value u64) void {
+        var index u64 = 0
+        while index < 4 {
+            self.Put8(at + index, value >> (index * 8))
+            index += 1
+        }
+    }
+
+    fn Put64(&self, at u64, value u64) void {
+        self.Put32(at, value & 4294967295)
+        self.Put32(at + 4, value >> 32)
+    }
+
+    fn Finish(&self) own bytes.Bytes {
+        match self.builder.Finish() {
+            Ok(found): found
+            Err(error): bytes.FromText("")
+        }
+    }
+}
+
+fn newRecord(size u64) own record {
+    var builder = match bytes.NewBuilder(size) {
+        Ok(found): found
+        Err(error): {
+            panic("cannot hold a request")
+        }
+    }
+    var index u64 = 0
+    while index < size {
+        match builder.WriteByte(0) {
+            Ok: {}
+            Err(error): {
+                panic("cannot hold a request")
+            }
+        }
+        index += 1
+    }
+    own record { builder = builder }
+}
+
+fn zeros(size u64) own bytes.Bytes {
+    var made = newRecord(size)
+    made.Finish()
+}
+
+fn byteAt(data bytes.Bytes, at u64) u64 {
+    match data.At(at) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn u32At(data bytes.Bytes, at u64) u64 {
+    var value u64 = 0
+    var index u64 = 0
+    while index < 4 {
+        value = value | (byteAt(data, at + index) << (index * 8))
+        index += 1
+    }
+    value
+}
+
+fn sliceOf(data bytes.Bytes, start u64, end u64) own bytes.Bytes {
+    const size = lengthOf(data)
+    var last = end
+    if last > size {
+        last = size
+    }
+    var first = start
+    if first > last {
+        first = last
+    }
+    match data.Slice(first, last) {
+        Ok(found): found
+        Err(error): bytes.FromText("")
+    }
+}
+
+fn joined(first bytes.Bytes, second bytes.Bytes) own bytes.Bytes {
+    var builder = match bytes.NewBuilder(lengthOf(first) + lengthOf(second)) {
+        Ok(found): found
+        Err(error): {
+            panic("cannot join bytes")
+        }
+    }
+    match builder.Write(first) {
+        Ok: {}
+        Err(error): {
+            panic("cannot join bytes")
+        }
+    }
+    match builder.Write(second) {
+        Ok: {}
+        Err(error): {
+            panic("cannot join bytes")
+        }
+    }
+    match builder.Finish() {
+        Ok(found): found
+        Err(error): bytes.FromText("")
+    }
+}
+
+// Returns `data` with `part` written over it from `at`, the size kept.
+fn overwritten(data bytes.Bytes, at u64, part bytes.Bytes) own bytes.Bytes {
+    const size = lengthOf(data)
+    const head = sliceOf(data, 0, at)
+    const middle = sliceOf(part, 0, size - lengthOf(head))
+    const tail = sliceOf(data, lengthOf(head) + lengthOf(middle), size)
+    joined(joined(head, middle), tail)
+}
+
+fn cText(data bytes.Bytes, start u64, end u64) String {
+    var stop = start
+    while stop < end && byteAt(data, stop) != 0 {
+        stop += 1
+    }
+    texts.Lossy(sliceOf(data, start, stop))
+}
+
+fn larger(first u64, second u64) u64 {
+    if first > second return first
+    second
+}
+
+fn smaller(first u64, second u64) u64 {
+    if first < second return first
+    second
+}
+
+fn listed(list String, value u64) bool {
+    text.Contains(list, " " + format.U64(value) + " ")
+}

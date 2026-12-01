@@ -1,0 +1,335 @@
+package v4l2
+
+import std.bytes
+import std.text
+import linux
+
+// What a request left behind: the error number, zero on success, or -1
+// when the codec helper stopped, and the structure and planes as the
+// kernel filled them.
+struct Exchange {
+    // Holds the error number.
+    Code i32
+    // Holds the request structure.
+    Arg own bytes.Bytes
+    // Holds the array of planes, or nothing.
+    Planes own bytes.Bytes
+}
+
+// The way requests reach a codec: its device opened here, or a helper
+// program that opens it and answers over a pipe.
+struct backend {
+    descriptor i32
+    process i32
+    input i32
+    output i32
+    dead bool
+
+    fn Relayed(self) bool {
+        self.process > 0
+    }
+
+    fn send(&self, message bytes.Bytes) bool {
+        if self.dead return false
+        var rest = sliceOf(message, 0, lengthOf(message))
+        while lengthOf(rest) > 0 {
+            const written = match linux.WriteSome(self.input, rest) {
+                Ok(count): count
+                Err(error): 0
+            }
+            if written == 0 {
+                self.dead = true
+                return false
+            }
+            rest = sliceOf(rest, written, lengthOf(rest))
+        }
+        true
+    }
+
+    fn take(&self, size u64) Option<own bytes.Bytes> {
+        var held = bytes.FromText("")
+        while lengthOf(held) < size {
+            const part = match linux.ReadSome(
+                self.output,
+                size - lengthOf(held)
+            ) {
+                Ok(found): found
+                Err(error): bytes.FromText("")
+            }
+            if lengthOf(part) == 0 {
+                self.dead = true
+                return .None
+            }
+            held = joined(held, part)
+        }
+        .Some(held)
+    }
+
+    fn word(&self) Option<u64> {
+        match self.take(4) {
+            Some(found): .Some(u32At(found, 0))
+            None: .None
+        }
+    }
+
+    // Reads the status of a request: the error number, or -1 when the
+    // helper is gone.
+    fn status(&self) i32 {
+        match self.word() {
+            Some(value): errorNumber(value)
+            None: -1
+        }
+    }
+
+    fn call(&self, message bytes.Bytes) i32 {
+        if !self.send(message) return -1
+        self.status()
+    }
+
+    fn control(
+        &self,
+        request u64,
+        arg bytes.Bytes,
+        planes bytes.Bytes
+    ) own Exchange {
+        if !self.Relayed() return sendControl(
+            self.descriptor,
+            request,
+            arg,
+            planes
+        )
+        var sent = bytes.FromText("")
+        if lengthOf(planes) > 0 && lengthOf(arg) >= 76 {
+            const count = smaller(u32At(arg, 72), lengthOf(planes) / 64)
+            sent = sliceOf(planes, 0, count * 64)
+        }
+        var message = newRecord(16)
+        message.Put32(0, 2)
+        message.Put64(4, request)
+        message.Put32(12, lengthOf(arg))
+        const head = joined(message.Finish(), arg)
+        var length = newRecord(4)
+        length.Put32(0, lengthOf(sent))
+        const whole = joined(joined(head, length.Finish()), sent)
+        const dead = own Exchange {
+            Code = -1
+            Arg = sliceOf(arg, 0, lengthOf(arg))
+            Planes = sliceOf(planes, 0, lengthOf(planes))
+        }
+        if !self.send(whole) return dead
+        const code = self.status()
+        if code < 0 return dead
+        const back = match self.take(lengthOf(arg)) {
+            Some(found): found
+            None: {
+                return dead
+            }
+        }
+        const filled = match self.take(lengthOf(sent)) {
+            Some(found): found
+            None: {
+                return dead
+            }
+        }
+        own Exchange {
+            Code = code
+            Arg = back
+            Planes = overwritten(planes, 0, filled)
+        }
+    }
+
+    fn mapRelayed(&self, offset u64, length u64) i32 {
+        var message = newRecord(12)
+        message.Put32(0, 3)
+        message.Put32(4, offset)
+        message.Put32(8, length)
+        self.call(message.Finish())
+    }
+
+    fn unmapRelayed(&self, offset u64) void {
+        var message = newRecord(8)
+        message.Put32(0, 8)
+        message.Put32(4, offset)
+        // The helper drops the mapping with the device in any case.
+        discard self.call(message.Finish())
+    }
+
+    fn push(&self, offset u64, data bytes.Bytes) i32 {
+        var message = newRecord(12)
+        message.Put32(0, 4)
+        message.Put32(4, offset)
+        message.Put32(8, lengthOf(data))
+        self.call(joined(message.Finish(), data))
+    }
+
+    fn pull(&self, offset u64, size u64) Result<own bytes.Bytes, i32> {
+        var message = newRecord(12)
+        message.Put32(0, 5)
+        message.Put32(4, offset)
+        message.Put32(8, size)
+        const code = self.call(message.Finish())
+        if code != 0 return .Err(code)
+        match self.take(size) {
+            Some(found): .Ok(found)
+            None: .Err(-1)
+        }
+    }
+
+    fn Poll(&self, events u64, milliseconds i32) u64 {
+        if !self.Relayed() {
+            const found = pollDescriptor(
+                self.descriptor,
+                eventsOf(events),
+                milliseconds
+            )
+            return wordOf(found)
+        }
+        var message = newRecord(12)
+        message.Put32(0, 6)
+        message.Put32(4, events)
+        message.Put32(8, wordOf(milliseconds))
+        if !self.send(message.Finish()) return 0
+        match self.word() {
+            Some(value): value & 65535
+            None: 0
+        }
+    }
+
+    fn Close(&self) void {
+        if !self.Relayed() {
+            linux.CloseDescriptor(self.descriptor)
+            return
+        }
+        if !self.dead {
+            var message = newRecord(4)
+            message.Put32(0, 7)
+            // The helper ends after this request whatever it answers.
+            discard self.call(message.Finish())
+        }
+        linux.CloseDescriptor(self.input)
+        // A helper that cannot be waited for has already been collected.
+        discard linux.WaitFor(self.process)
+        linux.CloseDescriptor(self.output)
+    }
+}
+
+fn errorNumber(value u64) i32 {
+    match i32.From(value & 2147483647) {
+        Ok(found): found
+        Err(error): 5
+    }
+}
+
+fn eventsOf(value u64) i32 {
+    match i32.From(value & 32767) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn wordOf(value i32) u64 {
+    var wide = i64.From(value)
+    if wide < 0 {
+        wide += 4294967296
+    }
+    match u64.From(wide) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn openNative(path String) Result<own backend, i32> {
+    const descriptor = match linux.OpenToUpdate(path) {
+        Ok(found): found
+        Err(error): {
+            return .Err(codeOf(error))
+        }
+    }
+    match linux.DoNotWait(descriptor) {
+        Ok: {}
+        Err(error): {
+            linux.CloseDescriptor(descriptor)
+            return .Err(codeOf(error))
+        }
+    }
+    .Ok(own backend {
+        descriptor = descriptor
+        process = 0
+        input = -1
+        output = -1
+        dead = false
+    })
+}
+
+fn openRelayed(helper String, path String) Result<own backend, i32> {
+    const toHelper = match linux.Pipe() {
+        Ok(found): found
+        Err(error): {
+            return .Err(codeOf(error))
+        }
+    }
+    const fromHelper = match linux.Pipe() {
+        Ok(found): found
+        Err(error): {
+            linux.CloseDescriptor(toHelper.Reader)
+            linux.CloseDescriptor(toHelper.Writer)
+            return .Err(codeOf(error))
+        }
+    }
+    var program = linux.NewProgram(helper, helper + "\0")
+    program.Environment = linux.Environment()
+    program.Input = toHelper.Reader
+    program.Output = fromHelper.Writer
+    const started = linux.Start(program)
+    linux.CloseDescriptor(toHelper.Reader)
+    linux.CloseDescriptor(fromHelper.Writer)
+    const process = match started {
+        Ok(found): found
+        Err(error): {
+            linux.CloseDescriptor(toHelper.Writer)
+            linux.CloseDescriptor(fromHelper.Reader)
+            return .Err(codeOf(error))
+        }
+    }
+    var relayed = own backend {
+        descriptor = -1
+        process = process
+        input = toHelper.Writer
+        output = fromHelper.Reader
+        dead = false
+    }
+    var message = newRecord(8)
+    message.Put32(0, 1)
+    message.Put32(4, text.ByteLen(path))
+    const code = relayed.call(joined(message.Finish(), bytes.FromText(path)))
+    if code != 0 {
+        relayed.Close()
+        return .Err(code)
+    }
+    .Ok(relayed)
+}
+
+fn codeOf(error linux.Error) i32 {
+    match error {
+        NotFound: 2
+        Permission: 13
+        Busy: 16
+        Exists: 17
+        Invalid: 22
+        NoDevice: 19
+        NoMedium: 123
+        Other(code): code
+    }
+}
+
+// Returns the text of an error number, as the C library writes it.
+fn Problem(code i32) String {
+    if code < 0 return HelperStopped()
+    linux.ErrorText(code)
+}
+
+// Returns why a request through a codec helper failed when the helper
+// itself stopped.
+fn HelperStopped() String {
+    "the codec helper stopped"
+}

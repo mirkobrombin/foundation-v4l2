@@ -1,0 +1,276 @@
+package v4l2
+
+import std.bytes
+
+// A hardware decoder for frames of one coded format.
+struct Decoder {
+    device own device
+    codec Codec
+    w u64
+    h u64
+    ready bool
+
+    fn setup(&self) Result<void, String> {
+        const outType = self.device.outLine.Type
+        const size = larger(self.w * self.h * 2, 1048576)
+        const coded = pictureFormat(self.w, self.h, self.codec.Format, 1, size)
+        const op = match self.device.SetFormat(outType, coded, false) {
+            Ok(found): found
+            Err(reason): {
+                return .Err(BadFormat())
+            }
+        }
+        if op.Format != self.codec.Format return .Err(BadFormat())
+        self.device.outLine.Pix = op
+        match self.device.Request(.Out, 4) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        var subscription = newRecord(32)
+        subscription.Put32(0, 5)
+        const done = self.device.control(
+            subscribeEvent(),
+            subscription.Finish(),
+            bytes.FromText("")
+        )
+        if done.Code != 0 return .Err(Problem(done.Code))
+        self.device.Stream(.Out, true)
+    }
+
+    fn sourceChanged(&self) bool {
+        var changed = false
+        while true {
+            const done = self.device.control(
+                dequeueEvent(),
+                zeros(136),
+                bytes.FromText("")
+            )
+            if done.Code != 0 return changed
+            if u32At(done.Arg, 0) == 5 {
+                changed = true
+            }
+        }
+        changed
+    }
+
+    fn rawFor(&self, current u64, kind u64) u64 {
+        if current == NV12() || current == NV12M() || current == XR24() {
+            return current
+        }
+        const offered = formatsOf(&self.device.backend, kind)
+        var formats = decodable()
+        while formats.Len() > 0 {
+            const next = match formats.Dequeue() {
+                Some(value): value
+                None: 0
+            }
+            if listed(offered, next) return next
+        }
+        0
+    }
+
+    fn startCapture(&self) Result<void, String> {
+        if self.device.captureLine.On {
+            // The old pictures are dropped whether or not the queue stops.
+            discard self.device.Stream(.Capture, false)
+            self.device.Unmap(.Capture)
+            // An empty request only returns the buffers already unmapped.
+            discard self.device.Request(.Capture, 0)
+        }
+        const captureType = self.device.captureLine.Type
+        const cur = match self.device.SetFormat(
+            captureType,
+            emptyFormat(),
+            true
+        ) {
+            Ok(found): found
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        const raw = self.rawFor(cur.Format, captureType)
+        if raw == 0 return .Err(BadFormat())
+        var planes u64 = 1
+        if raw == NV12M() {
+            planes = 2
+        }
+        const wanted = pictureFormat(cur.W, cur.H, raw, planes, 0)
+        const cp = match self.device.SetFormat(captureType, wanted, false) {
+            Ok(found): found
+            Err(reason): {
+                return .Err(BadFormat())
+            }
+        }
+        if cp.Format != raw return .Err(BadFormat())
+        self.device.captureLine.Pix = cp
+        match self.device.Request(.Capture, 6) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        var index u64 = 0
+        while index < self.device.captureLine.Count {
+            match self.device.QueueBuffer(.Capture, index, noneUsed()) {
+                Ok: {}
+                Err(reason): {
+                    return .Err(reason)
+                }
+            }
+            index += 1
+        }
+        match self.device.Stream(.Capture, true) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        self.ready = true
+        .Ok
+    }
+
+    // Decodes one coded frame and returns the picture, blue first, rows
+    // packed, or nothing while the codec has none ready.
+    fn Decode(&self, data bytes.Bytes) Result<own bytes.Bytes, String> {
+        const index = match self.device.Free(.Out) {
+            Some(found): found
+            None: {
+                return .Err("the codec stopped taking frames")
+            }
+        }
+        const outType = self.device.outLine.Type
+        const first = match self.device.PlaneBytes(outType, index, 0) {
+            Some(found): found
+            None: bytes.FromText("")
+        }
+        if lengthOf(data) > lengthOf(first) return .Err(TooBig())
+        self.device.SetPlane(outType, index, 0, overwritten(first, 0, data))
+        match self.device.QueueBuffer(.Out, index, oneUsed(lengthOf(data))) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        var frame = bytes.FromText("")
+        var round = 0
+        while round < 10 {
+            round += 1
+            const events = self.device.Wait(3, 100)
+            if (events & 2) != 0 && self.sourceChanged() {
+                match self.startCapture() {
+                    Ok: {}
+                    Err(reason): {
+                        return .Err(reason)
+                    }
+                }
+                continue
+            }
+            if !self.ready || (events & 1) == 0 continue
+            while true {
+                const taken = match self.device.Dequeue(.Capture) {
+                    Ok(found): found
+                    Err(reason): {
+                        break
+                    }
+                }
+                if taken.Used.First > 0 {
+                    frame = self.convert(taken.Index)
+                }
+                match self.device.QueueBuffer(
+                    .Capture,
+                    taken.Index,
+                    noneUsed()
+                ) {
+                    Ok: {}
+                    Err(reason): {
+                        return .Err(reason)
+                    }
+                }
+            }
+            if lengthOf(frame) > 0 break
+        }
+        .Ok(frame)
+    }
+
+    fn convert(&self, index u64) own bytes.Bytes {
+        const p = self.device.captureLine.Pix
+        const kind = self.device.captureLine.Type
+        const w = smaller(self.w, p.W)
+        const h = smaller(self.h, p.H)
+        const first = match self.device.PlaneBytes(kind, index, 0) {
+            Some(found): found
+            None: bytes.FromText("")
+        }
+        if p.Format == XR24() {
+            return match copyRows(
+                zeros(w * h * 4),
+                w * 4,
+                first,
+                p.Stride0,
+                w * 4,
+                h
+            ) {
+                Ok(found): found
+                Err(reason): bytes.FromText("")
+            }
+        }
+        if p.Format == NV12M() {
+            const second = match self.device.PlaneBytes(kind, index, 1) {
+                Some(found): found
+                None: bytes.FromText("")
+            }
+            return match FromNV12(first, p.Stride0, second, p.Stride1, w, h) {
+                Ok(found): found
+                Err(reason): bytes.FromText("")
+            }
+        }
+        const lumaSize = p.Stride0 * p.H
+        const luma = sliceOf(first, 0, lumaSize)
+        const chroma = sliceOf(first, lumaSize, lengthOf(first))
+        match FromNV12(luma, p.Stride0, chroma, p.Stride0, w, h) {
+            Ok(found): found
+            Err(reason): bytes.FromText("")
+        }
+    }
+
+    // Returns the width of the pictures.
+    fn Width(self) u64 {
+        self.w
+    }
+
+    // Returns the height of the pictures.
+    fn Height(self) u64 {
+        self.h
+    }
+
+    // Stops the codec and releases it.
+    fn Close(&self) void {
+        self.device.Close()
+    }
+}
+
+// Opens a decoder for frames of `w` by `h` pixels.
+fn NewDecoder(codec Codec, w u64, h u64) Result<own Decoder, String> {
+    const opened = match openDevice(codec) {
+        Ok(found): found
+        Err(reason): {
+            return .Err(reason)
+        }
+    }
+    var decoder = own Decoder {
+        device = opened
+        codec = copyCodec(codec)
+        w = w
+        h = h
+        ready = false
+    }
+    match decoder.setup() {
+        Ok: .Ok(decoder)
+        Err(reason): {
+            decoder.Close()
+            .Err(reason)
+        }
+    }
+}

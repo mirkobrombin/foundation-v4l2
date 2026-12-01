@@ -1,0 +1,253 @@
+package v4l2
+
+import std.bytes
+import std.collections
+import std.env
+import std.fs
+import gofiles
+
+fn picture(w u64, h u64, shift u64) own bytes.Bytes {
+    var made = newRecord(w * h * 4)
+    var y u64 = 0
+    while y < h {
+        var x u64 = 0
+        while x < w {
+            const at = (y * w + x) * 4
+            made.Put8(at, (x + shift) * 255 / w)
+            made.Put8(at + 1, y * 255 / h)
+            made.Put8(at + 2, (x + y + shift) * 2)
+            made.Put8(at + 3, 255)
+            x += 1
+        }
+        y += 1
+    }
+    made.Finish()
+}
+
+fn temporaryParent() String {
+    match env.Get("TMPDIR") {
+        Ok(found): match found {
+            Some(value): value
+            None: "/tmp"
+        }
+        Err(error): "/tmp"
+    }
+}
+
+fn fakeHelper() String {
+    const helper = "tests/fake-codec"
+    match fs.Exists(helper) {
+        Ok(found): {
+            if !found {
+                panic("the fake codec helper is missing")
+            }
+        }
+        Err(error): {
+            panic("the fake codec helper is missing")
+        }
+    }
+    match fs.Canonicalize(helper) {
+        Ok(found): found
+        Err(error): {
+            panic("the fake codec helper has no path")
+        }
+    }
+}
+
+fn writeSettings(
+    where String,
+    role String,
+    mplane bool,
+    raw String,
+    log String
+) void {
+    var flag = "false"
+    if mplane {
+        flag = "true"
+    }
+    const settings = "{\"role\": \"" + role + "\", \"mplane\": " + flag +
+        ", \"raw\": " + raw +
+        ", \"log\": \"" + log + "\"}"
+    match gofiles.WriteFileMode(where, bytes.FromText(settings), 420) {
+        Ok: {}
+        Err(reason): {
+            panic(reason)
+        }
+    }
+}
+
+fn firstOf(&list collections.Queue<Codec>, fourcc u64) Option<Codec> {
+    var found Option<Codec> = .None
+    var seen = false
+    var count = list.Len()
+    while count > 0 {
+        count -= 1
+        match list.Dequeue() {
+            Some(codec): {
+                if codec.Format == fourcc && !seen {
+                    found = .Some(copyCodec(codec))
+                    seen = true
+                }
+                list.Enqueue($codec)
+            }
+            None: {}
+        }
+    }
+    found
+}
+
+fn difference(first bytes.Bytes, second bytes.Bytes, w u64, h u64) u64 {
+    var sum u64 = 0
+    var index u64 = 0
+    while index < w * h {
+        var channel u64 = 0
+        while channel < 3 {
+            const a = byteAt(first, index * 4 + channel)
+            const b = byteAt(second, index * 4 + channel)
+            if a > b {
+                sum += a - b
+            } else {
+                sum += b - a
+            }
+            channel += 1
+        }
+        index += 1
+    }
+    sum / (w * h * 3)
+}
+
+// Runs five pictures through an encoder and a decoder behind the fake
+// helper and returns how many came back.
+fn roundTrip(dir String, mplane bool, raw String) u64 {
+    const log = dir + "/log"
+    writeSettings(dir + "/enc0", "encoder", mplane, raw, log)
+    writeSettings(dir + "/dec0", "decoder", mplane, raw, log)
+    const helper = fakeHelper()
+    var nodes = collections.NewQueue<String>()
+    nodes.Enqueue(dir + "/enc0")
+    nodes.Enqueue(dir + "/dec0")
+    var encoders = FindProxy(helper, &nodes, true)
+    var decoders = FindProxy(helper, &nodes, false)
+    expect(encoders.Len() == 1 && decoders.Len() == 1)
+    const ec = match firstOf(&encoders, FWHT()) {
+        Some(found): found
+        None: {
+            panic("no encoder")
+        }
+    }
+    const dc = match firstOf(&decoders, FWHT()) {
+        Some(found): found
+        None: {
+            panic("no decoder")
+        }
+    }
+    expect(ec.Card == "fake codec" && ec.Relayed())
+    expect(ec.Multiplanar() == mplane)
+    const w u64 = 96
+    const h u64 = 40
+    const madeEncoder = NewEncoder(ec, w, h) else reason {
+        panic(reason)
+    }
+    var encoder = madeEncoder
+    const madeDecoder = NewDecoder(dc, w, h) else reason {
+        panic(reason)
+    }
+    var decoder = madeDecoder
+    var decoded u64 = 0
+    var round u64 = 0
+    while round < 5 {
+        const source = picture(w, h, round * 7)
+        const coded = encoder.Encode(source, w * 4) else reason {
+            panic(reason)
+        }
+        expect(lengthOf(coded) > 0 && lengthOf(coded) < w * h * 4)
+        const frame = decoder.Decode(coded) else reason {
+            panic(reason)
+        }
+        if lengthOf(frame) > 0 {
+            decoded += 1
+            expect(lengthOf(frame) == w * h * 4)
+            expect(difference(source, frame, w, h) < 4)
+        }
+        round += 1
+    }
+    encoder.Close()
+    decoder.Close()
+    match fs.RemoveTree(dir, 64, 2) {
+        Ok: {}
+        Err(error): {
+            panic("cannot remove the test directory")
+        }
+    }
+    decoded
+}
+
+fn scratch(name String) String {
+    match gofiles.MakeTemporaryDirectory(temporaryParent(), name) {
+        Ok(found): found
+        Err(reason): {
+            panic(reason)
+        }
+    }
+}
+
+test "a picture goes through an encoder and a decoder in one memory plane" {
+    expect(roundTrip(scratch("v4l2-nv12"), false, "[\"NV12\"]") >= 3)
+}
+
+test "a picture goes through an encoder and a decoder in two memory planes" {
+    expect(roundTrip(scratch("v4l2-nm12"), true, "[\"NM12\"]") >= 3)
+}
+
+test "a picture goes through codecs that take 32-bit pixels" {
+    expect(roundTrip(scratch("v4l2-xr24"), false, "[\"XR24\"]") >= 3)
+}
+
+test "no codec is found without its helper" {
+    var nodes = collections.NewQueue<String>()
+    nodes.Enqueue("/dev/null")
+    expect(FindProxy("/nonexistent/helper", &nodes, true).Len() == 0)
+    expect(Find("/nonexistent", true).Len() == 0)
+}
+
+test "fourccs pack four characters" {
+    expect(Name(Fourcc("H264")) == "H264" && Fourcc("XR24") == 875713112)
+    expect(Name(NV12M()) == "NM12")
+}
+
+test "NV12 keeps a picture close to its colours" {
+    const w u64 = 64
+    const h u64 = 48
+    var made = newRecord(w * h * 4)
+    var index u64 = 0
+    while index < w * h {
+        const x = index % w
+        const y = index / w
+        made.Put8(index * 4, x * 4)
+        made.Put8(index * 4 + 1, y * 5)
+        made.Put8(index * 4 + 2, 128 + x - y)
+        made.Put8(index * 4 + 3, 255)
+        index += 1
+    }
+    const source = made.Finish()
+    const planes = ToNV12(
+        zeros(w * h),
+        w,
+        zeros(w * h / 2),
+        w,
+        source,
+        w * 4,
+        w,
+        h
+    ) else reason {
+        panic(reason)
+    }
+    const back = FromNV12(planes.Luma, w, planes.Chroma, w, w, h) else reason {
+        panic(reason)
+    }
+    expect(difference(source, back, w, h) < 3)
+    match ToNV12(zeros(10), w, zeros(10), w, source, w * 4, w, h) {
+        Ok(found): panic("small planes were filled")
+        Err(reason): expect(reason == TooSmall())
+    }
+}

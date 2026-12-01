@@ -1,0 +1,278 @@
+package v4l2
+
+import std.bytes
+
+extern c fn bufferNative(size u64) *u8 as v4l2_buffer
+extern c fn releaseNative(buffer *u8) void as v4l2_release
+extern c fn controlNative(
+    descriptor i32,
+    request u64,
+    arg *u8,
+    planes *u8,
+    planesSize u64
+) i32 as v4l2_control
+extern c fn pollNative(
+    descriptor i32,
+    events i32,
+    milliseconds i32
+) i32 as v4l2_poll
+extern c fn toNV12Native(
+    luma *u8,
+    lumaStride u64,
+    chroma *u8,
+    chromaStride u64,
+    pix *u8,
+    stride u64,
+    width u64,
+    height u64
+) void as v4l2_to_nv12
+extern c fn fromNV12Native(
+    target *u8,
+    luma *u8,
+    lumaStride u64,
+    chroma *u8,
+    chromaStride u64,
+    width u64,
+    height u64
+) void as v4l2_from_nv12
+extern c fn copyRowsNative(
+    target *u8,
+    targetStride u64,
+    source *u8,
+    sourceStride u64,
+    rowBytes u64,
+    rows u64
+) void as v4l2_copy_rows
+
+fn lengthOf(data bytes.Bytes) u64 {
+    match data.Len() {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+// Copies bytes into native memory of at least `size` bytes, the rest
+// zero; the caller releases it.
+fn rawCopy(data bytes.Bytes, size u64) *u8 {
+    // SAFETY: the buffer holds `size` bytes; the caller releases it.
+    unsafe {
+        const buffer = bufferNative(size)
+        const length = lengthOf(data)
+        var copied u64 = length
+        if copied > size {
+            copied = size
+        }
+        const part = match data.Slice(0, copied) {
+            Ok(found): found
+            Err(error): bytes.FromText("")
+        }
+        match part.CopyToRaw(buffer, size) {
+            Ok: {}
+            // A part that will not copy leaves zeros.
+            Err(error): {}
+        }
+        return buffer
+    }
+    panic("unsafe blocks run")
+}
+
+// Copies native memory out and releases it.
+fn rawTaken(buffer *u8, size u64) own bytes.Bytes {
+    // SAFETY: `buffer` holds `size` bytes and is released here.
+    unsafe {
+        const copied = bytes.CopyFromRaw(buffer, size)
+        releaseNative(buffer)
+        return match copied {
+            Ok(found): found
+            Err(error): bytes.FromText("")
+        }
+    }
+    bytes.FromText("")
+}
+
+// Sends a request on a descriptor: `arg` is the structure, `planes` the
+// array a multi-planar buffer points at, or empty. Returns the error
+// number and what the kernel left in both.
+fn sendControl(
+    descriptor i32,
+    request u64,
+    arg bytes.Bytes,
+    planes bytes.Bytes
+) own Exchange {
+    const argSize = lengthOf(arg)
+    const planeSize = lengthOf(planes)
+    // SAFETY: each buffer holds its size until it is taken back.
+    unsafe {
+        const argument = rawCopy(arg, argSize)
+        const array = rawCopy(planes, planeSize)
+        const code = controlNative(
+            descriptor,
+            request,
+            argument,
+            array,
+            planeSize
+        )
+        return own Exchange {
+            Code = code
+            Arg = rawTaken(argument, argSize)
+            Planes = rawTaken(array, planeSize)
+        }
+    }
+    own Exchange {
+        Code = 22
+        Arg = bytes.FromText("")
+        Planes = bytes.FromText("")
+    }
+}
+
+// Waits up to `milliseconds` for events on a descriptor.
+fn pollDescriptor(descriptor i32, events i32, milliseconds i32) i32 {
+    pollNative(descriptor, events, milliseconds)
+}
+
+// Converts pixels, blue first, rows `stride` bytes apart, into the NV12
+// planes held in `luma` and `chroma`, rows `lumaStride` and
+// `chromaStride` apart, keeping the bytes the picture does not cover.
+fn ToNV12(
+    luma bytes.Bytes,
+    lumaStride u64,
+    chroma bytes.Bytes,
+    chromaStride u64,
+    pix bytes.Bytes,
+    stride u64,
+    width u64,
+    height u64
+) Result<own Planes, String> {
+    if width == 0 || height == 0 {
+        return .Ok(own Planes { Luma = copyOf(luma) Chroma = copyOf(chroma) })
+    }
+    const lumaSize = lengthOf(luma)
+    const chromaSize = lengthOf(chroma)
+    const halves = (height + 1) / 2
+    const wide = width + width % 2
+    if lumaStride < width || lumaSize < (height - 1) * lumaStride + width {
+        return .Err(TooSmall())
+    }
+    if chromaStride < wide || chromaSize < (halves - 1) * chromaStride + wide {
+        return .Err(TooSmall())
+    }
+    if stride < width * 4 || lengthOf(pix) < (height - 1) * stride + width * 4 {
+        return .Err(TooSmall())
+    }
+    // SAFETY: the sizes were checked above; each buffer is taken back.
+    unsafe {
+        const lumaRaw = rawCopy(luma, lumaSize)
+        const chromaRaw = rawCopy(chroma, chromaSize)
+        const pixRaw = rawCopy(pix, lengthOf(pix))
+        toNV12Native(
+            lumaRaw,
+            lumaStride,
+            chromaRaw,
+            chromaStride,
+            pixRaw,
+            stride,
+            width,
+            height
+        )
+        releaseNative(pixRaw)
+        return .Ok(own Planes {
+            Luma = rawTaken(lumaRaw, lumaSize)
+            Chroma = rawTaken(chromaRaw, chromaSize)
+        })
+    }
+    .Err(TooSmall())
+}
+
+// Converts NV12 planes into `width` by `height` pixels, blue first, rows
+// packed, the fourth byte 255.
+fn FromNV12(
+    luma bytes.Bytes,
+    lumaStride u64,
+    chroma bytes.Bytes,
+    chromaStride u64,
+    width u64,
+    height u64
+) Result<own bytes.Bytes, String> {
+    const size = width * height * 4
+    if width == 0 || height == 0 return .Ok(bytes.FromText(""))
+    const halves = (height + 1) / 2
+    const wide = width + width % 2
+    const lumaNeeded = (height - 1) * lumaStride + width
+    if lumaStride < width || lengthOf(luma) < lumaNeeded {
+        return .Err(TooSmall())
+    }
+    const chromaNeeded = (halves - 1) * chromaStride + wide
+    if chromaStride < wide || lengthOf(chroma) < chromaNeeded {
+        return .Err(TooSmall())
+    }
+    // SAFETY: the sizes were checked above; each buffer is released.
+    unsafe {
+        const target = bufferNative(size)
+        const lumaRaw = rawCopy(luma, lengthOf(luma))
+        const chromaRaw = rawCopy(chroma, lengthOf(chroma))
+        fromNV12Native(
+            target,
+            lumaRaw,
+            lumaStride,
+            chromaRaw,
+            chromaStride,
+            width,
+            height
+        )
+        releaseNative(lumaRaw)
+        releaseNative(chromaRaw)
+        return .Ok(rawTaken(target, size))
+    }
+    .Err(TooSmall())
+}
+
+// Copies `rows` rows of `rowBytes` bytes from rows `sourceStride` apart
+// into `target`, rows `targetStride` apart, keeping the other bytes.
+fn copyRows(
+    target bytes.Bytes,
+    targetStride u64,
+    source bytes.Bytes,
+    sourceStride u64,
+    rowBytes u64,
+    rows u64
+) Result<own bytes.Bytes, String> {
+    if rows == 0 return .Ok(copyOf(target))
+    const targetSize = lengthOf(target)
+    const targetNeeded = (rows - 1) * targetStride + rowBytes
+    if targetStride < rowBytes || targetSize < targetNeeded {
+        return .Err(TooSmall())
+    }
+    const sourceNeeded = (rows - 1) * sourceStride + rowBytes
+    if sourceStride < rowBytes || lengthOf(source) < sourceNeeded {
+        return .Err(TooSmall())
+    }
+    // SAFETY: the sizes were checked above; each buffer is taken back.
+    unsafe {
+        const into = rawCopy(target, targetSize)
+        const from = rawCopy(source, lengthOf(source))
+        copyRowsNative(into, targetStride, from, sourceStride, rowBytes, rows)
+        releaseNative(from)
+        return .Ok(rawTaken(into, targetSize))
+    }
+    .Err(TooSmall())
+}
+
+// The two planes of an NV12 picture.
+struct Planes {
+    // Holds the luma rows.
+    Luma own bytes.Bytes
+    // Holds the interleaved chroma rows.
+    Chroma own bytes.Bytes
+}
+
+fn copyOf(data bytes.Bytes) own bytes.Bytes {
+    match data.Slice(0, lengthOf(data)) {
+        Ok(found): found
+        Err(error): bytes.FromText("")
+    }
+}
+
+// Returns why a conversion was refused.
+fn TooSmall() String {
+    "the picture does not fit the codec buffer"
+}

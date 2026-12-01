@@ -1,0 +1,754 @@
+package v4l2
+
+import std.bytes
+import std.collections
+import linux
+
+// The layout of the pictures a queue of the codec carries.
+struct PixFormat {
+    // Holds the width in pixels.
+    W u64
+    // Holds the height in pixels.
+    H u64
+    // Holds the fourcc of the pixel format.
+    Format u64
+    // Holds how many memory planes a picture takes.
+    Planes u64
+    // Holds the bytes per row of the first two planes.
+    Stride0 u64
+    // Holds the bytes per row of the second plane.
+    Stride1 u64
+    // Holds the size of the first plane.
+    Size0 u64
+    // Holds the size of the second plane.
+    Size1 u64
+}
+
+fn emptyFormat() PixFormat {
+    PixFormat {
+        W = 0
+        H = 0
+        Format = 0
+        Planes = 0
+        Stride0 = 0
+        Stride1 = 0
+        Size0 = 0
+        Size1 = 0
+    }
+}
+
+fn pictureFormat(w u64, h u64, format u64, planes u64, size u64) PixFormat {
+    PixFormat {
+        W = w
+        H = h
+        Format = format
+        Planes = planes
+        Stride0 = 0
+        Stride1 = 0
+        Size0 = size
+        Size1 = 0
+    }
+}
+
+// One queue of the codec: pictures going in or coming out.
+struct line {
+    Type u64
+    Count u64
+    Queued u64
+    Planes u64
+    Pix PixFormat
+    On bool
+}
+
+fn newLine(kind u64) line {
+    line {
+        Type = kind
+        Count = 0
+        Queued = 0
+        Planes = 0
+        Pix = emptyFormat()
+        On = false
+    }
+}
+
+// The memory of one plane of one buffer, mapped from the device or, for
+// a codec behind a helper, held here and copied over the pipe.
+struct region {
+    Type u64
+    Index u64
+    Plane u64
+    Offset u64
+    Length u64
+    mapping Option<own linux.Mapping>
+    shadow own bytes.Bytes
+
+    fn Is(self, kind u64, index u64, plane u64) bool {
+        self.Type == kind && self.Index == index && self.Plane == plane
+    }
+}
+
+// How many bytes of each plane a buffer holds.
+struct used {
+    Count u64
+    First u64
+    Second u64
+
+    fn At(self, plane u64) u64 {
+        if plane >= self.Count return 0
+        if plane == 0 return self.First
+        self.Second
+    }
+}
+
+fn noneUsed() used {
+    used { Count = 0 First = 0 Second = 0 }
+}
+
+fn oneUsed(first u64) used {
+    used { Count = 1 First = first Second = 0 }
+}
+
+fn twoUsed(first u64, second u64) used {
+    used { Count = 2 First = first Second = second }
+}
+
+// Tells which queue of the codec a step works on.
+enum side {
+    Out
+    Capture
+}
+
+// An open codec and its two queues.
+struct device {
+    backend own backend
+    Mplane bool
+    outLine line
+    captureLine line
+    regions own collections.Queue<own region>
+
+    fn lineOf(self, which side) line {
+        match which {
+            Out: self.outLine
+            Capture: self.captureLine
+        }
+    }
+
+    fn setLine(&self, which side, value line) void {
+        match which {
+            Out: {
+                self.outLine = value
+            }
+            Capture: {
+                self.captureLine = value
+            }
+        }
+    }
+
+    fn control(
+        &self,
+        request u64,
+        arg bytes.Bytes,
+        planes bytes.Bytes
+    ) own Exchange {
+        self.backend.control(request, arg, planes)
+    }
+
+    fn SetFormat(
+        &self,
+        kind u64,
+        p PixFormat,
+        get bool
+    ) Result<PixFormat, String> {
+        var f = newRecord(formatSize())
+        f.Put32(0, kind)
+        var request = setFormatRequest()
+        if get {
+            request = getFormatRequest()
+        } else {
+            f.Put32(8, p.W)
+            f.Put32(12, p.H)
+            f.Put32(16, p.Format)
+            f.Put32(20, 1)
+            f.Put32(28, p.Size0)
+            if self.Mplane {
+                f.Put8(188, larger(p.Planes, 1))
+            }
+        }
+        const done = self.control(request, f.Finish(), bytes.FromText(""))
+        if done.Code != 0 return .Err(Problem(done.Code))
+        var r = emptyFormat()
+        r.W = u32At(done.Arg, 8)
+        r.H = u32At(done.Arg, 12)
+        r.Format = u32At(done.Arg, 16)
+        if self.Mplane {
+            r.Planes = byteAt(done.Arg, 188)
+            if r.Planes > 0 {
+                r.Size0 = u32At(done.Arg, 28)
+                r.Stride0 = u32At(done.Arg, 32)
+            }
+            if r.Planes > 1 {
+                r.Size1 = u32At(done.Arg, 48)
+                r.Stride1 = u32At(done.Arg, 52)
+            }
+            return .Ok(r)
+        }
+        r.Planes = 1
+        r.Stride0 = u32At(done.Arg, 24)
+        r.Size0 = u32At(done.Arg, 28)
+        .Ok(r)
+    }
+
+    fn Crop(&self, w u64, h u64) void {
+        var selection = newRecord(64)
+        selection.Put32(0, 2)
+        selection.Put32(20, w)
+        selection.Put32(24, h)
+        // A codec that cannot crop sends the padding along.
+        discard self.control(
+            selectionRequest(),
+            selection.Finish(),
+            bytes.FromText("")
+        )
+    }
+
+    fn bufferRecord(&self, which line, index u64) own bytes.Bytes {
+        var b = newRecord(bufferSize())
+        b.Put32(0, index)
+        b.Put32(4, which.Type)
+        b.Put32(60, 1)
+        if self.Mplane {
+            b.Put32(72, which.Planes)
+        }
+        b.Finish()
+    }
+
+    fn planeRecord(self) own bytes.Bytes {
+        if !self.Mplane return bytes.FromText("")
+        zeros(512)
+    }
+
+    fn Request(&self, which side, count u64) Result<void, String> {
+        var current = self.lineOf(which)
+        var r = newRecord(20)
+        r.Put32(0, count)
+        r.Put32(4, current.Type)
+        r.Put32(8, 1)
+        const done = self.control(
+            requestBuffers(),
+            r.Finish(),
+            bytes.FromText("")
+        )
+        if done.Code != 0 return .Err(Problem(done.Code))
+        const n = u32At(done.Arg, 0)
+        if count > 0 && n == 0 return .Err("the codec gave no buffers")
+        current.Count = n
+        current.Queued = 0
+        current.Planes = larger(current.Pix.Planes, 1)
+        self.setLine(which, current)
+        var index u64 = 0
+        while index < n {
+            const asked = self.control(
+                queryBuffer(),
+                self.bufferRecord(current, index),
+                self.planeRecord()
+            )
+            if asked.Code != 0 return .Err(Problem(asked.Code))
+            var plane u64 = 0
+            while plane < current.Planes {
+                const length = planeLength(
+                    asked.Arg,
+                    asked.Planes,
+                    plane,
+                    self.Mplane
+                )
+                const offset = planeOffset(
+                    asked.Arg,
+                    asked.Planes,
+                    plane,
+                    self.Mplane
+                )
+                const mapped = self.mapPlane(
+                    current.Type,
+                    index,
+                    plane,
+                    offset,
+                    length
+                )
+                match mapped {
+                    Ok: {}
+                    Err(reason): {
+                        return .Err(reason)
+                    }
+                }
+                plane += 1
+            }
+            index += 1
+        }
+        .Ok
+    }
+
+    fn mapPlane(
+        &self,
+        kind u64,
+        index u64,
+        plane u64,
+        offset u64,
+        length u64
+    ) Result<void, String> {
+        if self.backend.Relayed() {
+            const code = self.backend.mapRelayed(offset, length)
+            if code != 0 return .Err(Problem(code))
+            self.regions.Enqueue(own region {
+                Type = kind
+                Index = index
+                Plane = plane
+                Offset = offset
+                Length = length
+                mapping = .None
+                shadow = zeros(length)
+            })
+            return .Ok
+        }
+        const mapping = match linux.Map(
+            self.backend.descriptor,
+            offset,
+            length,
+            .ReadWrite
+        ) {
+            Ok(found): found
+            Err(error): {
+                return .Err(Problem(codeOf(error)))
+            }
+        }
+        self.regions.Enqueue(own region {
+            Type = kind
+            Index = index
+            Plane = plane
+            Offset = offset
+            Length = length
+            mapping = .Some(mapping)
+            shadow = bytes.FromText("")
+        })
+        .Ok
+    }
+
+    // Returns the bytes of a plane, or nothing when it is not mapped.
+    fn PlaneBytes(
+        &self,
+        kind u64,
+        index u64,
+        plane u64
+    ) Option<own bytes.Bytes> {
+        var found Option<own bytes.Bytes> = .None
+        var count = self.regions.Len()
+        while count > 0 {
+            count -= 1
+            match self.regions.Dequeue() {
+                Some(held): {
+                    var memory = held
+                    if memory.Is(kind, index, plane) {
+                        found = .Some(regionBytes(&memory))
+                    }
+                    self.regions.Enqueue($memory)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    // Replaces the bytes of a plane from its start.
+    fn SetPlane(&self, kind u64, index u64, plane u64, data bytes.Bytes) void {
+        var count = self.regions.Len()
+        while count > 0 {
+            count -= 1
+            match self.regions.Dequeue() {
+                Some(held): {
+                    var memory = held
+                    if memory.Is(kind, index, plane) {
+                        setRegion(&memory, data)
+                    }
+                    self.regions.Enqueue($memory)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn placeOf(&self, kind u64, index u64, plane u64) Option<place> {
+        var found Option<place> = .None
+        var count = self.regions.Len()
+        while count > 0 {
+            count -= 1
+            match self.regions.Dequeue() {
+                Some(held): {
+                    if held.Is(kind, index, plane) {
+                        found = .Some(place {
+                            Offset = held.Offset
+                            Length = held.Length
+                        })
+                    }
+                    self.regions.Enqueue($held)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    fn pushPlanes(
+        &self,
+        current line,
+        index u64,
+        amounts used
+    ) Result<void, String> {
+        var plane u64 = 0
+        var planes u64 = 1
+        if self.Mplane {
+            planes = current.Planes
+        }
+        while plane < planes {
+            match self.PlaneBytes(current.Type, index, plane) {
+                Some(data): {
+                    const size = smaller(amounts.At(plane), lengthOf(data))
+                    const offset = match self.placeOf(
+                        current.Type,
+                        index,
+                        plane
+                    ) {
+                        Some(found): found.Offset
+                        None: 0
+                    }
+                    const code = self.backend.push(
+                        offset,
+                        sliceOf(data, 0, size)
+                    )
+                    if code != 0 return .Err(Problem(code))
+                }
+                None: {}
+            }
+            plane += 1
+        }
+        .Ok
+    }
+
+    fn pullPlanes(
+        &self,
+        current line,
+        index u64,
+        arg bytes.Bytes,
+        planes bytes.Bytes
+    ) Result<void, String> {
+        var count u64 = 1
+        if self.Mplane {
+            count = larger(current.Planes, 1)
+        }
+        var plane u64 = 0
+        while plane < count {
+            match self.PlaneBytes(current.Type, index, plane) {
+                Some(data): {
+                    var amount = u32At(arg, 8)
+                    if self.Mplane {
+                        amount = u32At(planes, plane * 64)
+                    }
+                    const size = smaller(amount, lengthOf(data))
+                    const offset = match self.placeOf(
+                        current.Type,
+                        index,
+                        plane
+                    ) {
+                        Some(found): found.Offset
+                        None: 0
+                    }
+                    const pulled = match self.backend.pull(offset, size) {
+                        Ok(found): found
+                        Err(code): {
+                            return .Err(Problem(code))
+                        }
+                    }
+                    self.SetPlane(
+                        current.Type,
+                        index,
+                        plane,
+                        overwritten(data, 0, pulled)
+                    )
+                }
+                None: {}
+            }
+            plane += 1
+        }
+        .Ok
+    }
+
+    fn QueueBuffer(
+        &self,
+        which side,
+        index u64,
+        amounts used
+    ) Result<void, String> {
+        var current = self.lineOf(which)
+        var b = self.bufferRecord(current, index)
+        var planes = self.planeRecord()
+        if self.Mplane {
+            var filled = newRecord(512)
+            var plane u64 = 0
+            while plane < current.Planes {
+                filled.Put32(plane * 64, amounts.At(plane))
+                const length = match self.placeOf(current.Type, index, plane) {
+                    Some(found): found.Length
+                    None: 0
+                }
+                filled.Put32(plane * 64 + 4, length)
+                plane += 1
+            }
+            planes = filled.Finish()
+        }
+        if !self.Mplane && amounts.Count > 0 {
+            b = overwritten(b, 8, littleWord(amounts.First))
+        }
+        if self.backend.Relayed() && isOutput(current.Type) {
+            match self.pushPlanes(current, index, amounts) {
+                Ok: {}
+                Err(reason): {
+                    return .Err(reason)
+                }
+            }
+        }
+        const done = self.control(queueRequest(), b, planes)
+        if done.Code != 0 return .Err(Problem(done.Code))
+        current.Queued = current.Queued | bitOf(index)
+        self.setLine(which, current)
+        .Ok
+    }
+
+    fn Dequeue(&self, which side) Result<Taken, String> {
+        var current = self.lineOf(which)
+        const done = self.control(
+            dequeueRequest(),
+            self.bufferRecord(current, 0),
+            self.planeRecord()
+        )
+        if done.Code != 0 return .Err(Problem(done.Code))
+        const index = u32At(done.Arg, 0)
+        if self.backend.Relayed() && !isOutput(current.Type) {
+            match self.pullPlanes(current, index, done.Arg, done.Planes) {
+                Ok: {}
+                Err(reason): {
+                    return .Err(reason)
+                }
+            }
+        }
+        if index >= current.Count {
+            return .Err("the codec returned an unknown buffer")
+        }
+        current.Queued = current.Queued & (18446744073709551615 - bitOf(index))
+        self.setLine(which, current)
+        if self.Mplane {
+            var amounts = noneUsed()
+            amounts.Count = current.Planes
+            amounts.First = u32At(done.Planes, 0)
+            amounts.Second = u32At(done.Planes, 64)
+            return .Ok(Taken { Index = index Used = amounts })
+        }
+        .Ok(Taken { Index = index Used = oneUsed(u32At(done.Arg, 8)) })
+    }
+
+    fn Stream(&self, which side, on bool) Result<void, String> {
+        var current = self.lineOf(which)
+        var request = streamOff()
+        if on {
+            request = streamOn()
+        }
+        var kind = newRecord(4)
+        kind.Put32(0, current.Type)
+        const done = self.control(request, kind.Finish(), bytes.FromText(""))
+        if done.Code != 0 return .Err(Problem(done.Code))
+        current.On = on
+        self.setLine(which, current)
+        .Ok
+    }
+
+    fn Wait(&self, events u64, milliseconds i32) u64 {
+        self.backend.Poll(events, milliseconds)
+    }
+
+    fn firstFree(self, which side) Option<u64> {
+        const current = self.lineOf(which)
+        var index u64 = 0
+        while index < current.Count {
+            if (current.Queued & bitOf(index)) == 0 return .Some(index)
+            index += 1
+        }
+        .None
+    }
+
+    // Returns a buffer of a queue the codec is not holding, taking back
+    // the ones it is done with, or nothing when it keeps them all.
+    fn Free(&self, which side) Option<u64> {
+        match self.firstFree(which) {
+            Some(found): {
+                return .Some(found)
+            }
+            None: {}
+        }
+        while true {
+            match self.Dequeue(which) {
+                Ok(taken): {}
+                Err(reason): {
+                    break
+                }
+            }
+        }
+        match self.firstFree(which) {
+            Some(found): {
+                return .Some(found)
+            }
+            None: {}
+        }
+        if (self.Wait(4, 1000) & 4) == 0 return .None
+        match self.Dequeue(which) {
+            Ok(taken): .Some(taken.Index)
+            Err(reason): .None
+        }
+    }
+
+    fn Unmap(&self, which side) void {
+        var current = self.lineOf(which)
+        var count = self.regions.Len()
+        while count > 0 {
+            count -= 1
+            match self.regions.Dequeue() {
+                Some(held): {
+                    if held.Type != current.Type {
+                        self.regions.Enqueue($held)
+                        continue
+                    }
+                    if self.backend.Relayed() {
+                        self.backend.unmapRelayed(held.Offset)
+                    }
+                }
+                None: {}
+            }
+        }
+        current.Count = 0
+        current.Queued = 0
+        self.setLine(which, current)
+    }
+
+    fn Close(&self) void {
+        if self.outLine.On {
+            // A queue that will not stop goes with the device.
+            discard self.Stream(.Out, false)
+        }
+        if self.captureLine.On {
+            // A queue that will not stop goes with the device.
+            discard self.Stream(.Capture, false)
+        }
+        self.Unmap(.Out)
+        self.Unmap(.Capture)
+        self.backend.Close()
+    }
+}
+
+// Where a plane sits in the device memory.
+struct place {
+    Offset u64
+    Length u64
+}
+
+// A buffer taken back from the codec and how full its planes are.
+struct Taken {
+    // Holds the index of the buffer.
+    Index u64
+    // Holds the bytes used in each plane.
+    Used used
+}
+
+fn regionBytes(&memory region) own bytes.Bytes {
+    const mapping = replace memory.mapping with .None
+    match mapping {
+        Some(mapped): {
+            const data = match mapped.Read(0, mapped.Size()) {
+                Ok(found): found
+                Err(error): bytes.FromText("")
+            }
+            memory.mapping = .Some(mapped)
+            data
+        }
+        None: sliceOf(memory.shadow, 0, lengthOf(memory.shadow))
+    }
+}
+
+fn setRegion(&memory region, data bytes.Bytes) void {
+    const mapping = replace memory.mapping with .None
+    match mapping {
+        Some(mapped): {
+            match mapped.Write(0, sliceOf(data, 0, mapped.Size())) {
+                Ok: {}
+                // A write outside the mapping is cut to it above.
+                Err(error): {}
+            }
+            memory.mapping = .Some(mapped)
+        }
+        None: {
+            memory.shadow = overwritten(memory.shadow, 0, data)
+        }
+    }
+}
+
+fn planeLength(
+    arg bytes.Bytes,
+    planes bytes.Bytes,
+    plane u64,
+    mplane bool
+) u64 {
+    if !mplane return u32At(arg, 72)
+    u32At(planes, plane * 64 + 4)
+}
+
+fn planeOffset(
+    arg bytes.Bytes,
+    planes bytes.Bytes,
+    plane u64,
+    mplane bool
+) u64 {
+    if !mplane return u32At(arg, 64)
+    u32At(planes, plane * 64 + 8)
+}
+
+fn littleWord(value u64) own bytes.Bytes {
+    var word = newRecord(4)
+    word.Put32(0, value)
+    word.Finish()
+}
+
+fn bitOf(index u64) u64 {
+    if index >= 64 return 0
+    1 << index
+}
+
+fn isOutput(kind u64) bool {
+    kind == 2 || kind == 10
+}
+
+fn openDevice(codec Codec) Result<own device, String> {
+    const opened = match codec.open() {
+        Ok(found): found
+        Err(code): {
+            return .Err(Problem(code))
+        }
+    }
+    var captureType u64 = 1
+    var outType u64 = 2
+    if codec.mplane {
+        captureType = 9
+        outType = 10
+    }
+    .Ok(own device {
+        backend = opened
+        Mplane = codec.mplane
+        outLine = newLine(outType)
+        captureLine = newLine(captureType)
+        regions = collections.NewQueue<own region>()
+    })
+}

@@ -1,10 +1,10 @@
 package v4l2
 
+import gofiles
 import std.bytes
 import std.collections
 import std.env
 import std.fs
-import gofiles
 
 fn picture(w u64, h u64, shift u64) own bytes.Bytes {
     var made = newRecord(w * h * 4)

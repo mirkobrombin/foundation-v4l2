@@ -42,7 +42,7 @@ codec are written before they are queued, and buffers coming back are read after
 ## Use
 
 ```
-dependency v4l2 ^0.1.0 registry foundation
+dependency v4l2 ^0.1.1 registry foundation
 ```
 
 ```foundation

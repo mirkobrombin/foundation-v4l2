@@ -1,8 +1,8 @@
 package v4l2
 
+import linux
 import std.bytes
 import std.text
-import linux
 
 // What a request left behind: the error number, zero on success, or -1
 // when the codec helper stopped, and the structure and planes as the

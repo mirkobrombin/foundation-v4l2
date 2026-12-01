@@ -1,5 +1,5 @@
 format foundation.lock/v1
-root v4l2 0.1.0
+root v4l2 0.1.1
 target linux
 foreign c v4l2-native 0.1.0 path native abi c/v1 sha256:4828501986d417d268186b903e48acfa9269ce564e63b20f50af12d6bec42cd8
 package gofiles 0.1.2 sha256:358662abe731e30ddad0f557f7c1d3b2ce46218be0121935b1ef2f8a723f5bbe registry foundation

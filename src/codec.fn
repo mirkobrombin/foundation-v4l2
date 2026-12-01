@@ -1,12 +1,12 @@
 package v4l2
 
+import gofiles
 import std.bytes
 import std.collections
 import std.format
 import std.fs
-import std.text
 import std.path
-import gofiles
+import std.text
 import texts
 
 fn queryCapability() u64 {

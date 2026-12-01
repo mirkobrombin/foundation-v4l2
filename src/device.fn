@@ -1,8 +1,8 @@
 package v4l2
 
+import linux
 import std.bytes
 import std.collections
-import linux
 
 // The layout of the pictures a queue of the codec carries.
 struct PixFormat {

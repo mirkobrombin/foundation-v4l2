@@ -1,0 +1,206 @@
+package v4l2
+
+extern c fn allocateNative(count usize, size usize) *void as calloc
+extern c fn freeNative(memory *void) void as free
+
+fn bufferNative(size u64) *u8 {
+    const wanted u64 = size if size > 0 else 1
+    // SAFETY: calloc returns wanted zeroed bytes or null, and null is refused before use.
+    unsafe {
+        const buffer = pointerCast<*u8>(allocateNative(1, usize.From(wanted)))
+        if isNull(buffer) {
+            panic("out of memory")
+        }
+        return buffer
+    }
+    panic("unsafe blocks run")
+}
+
+fn releaseNative(buffer *u8) void {
+    // SAFETY: the buffer came from calloc in this package.
+    unsafe {
+        freeNative(pointerCast<*void>(buffer))
+    }
+}
+
+fn controlNative(descriptor i32, request u64, arg *u8, planes *u8, planesSize u64) i32 {
+    var result isize = -4
+    // SAFETY: arg holds the request's argument; with planes, byte 64 is the plane pointer.
+    unsafe {
+        const field = pointerCast<*u64>(arg + 64)
+        if planesSize > 0 {
+            *field = u64.From(pointerAddress(planes))
+        }
+        while result == -4 {
+            result = syscall("ioctl", descriptor, request, arg)
+        }
+        if planesSize > 0 {
+            *field = 0
+        }
+    }
+    if result >= 0 return 0
+    const code = i32.From(-result) else error { return 5 }
+    code
+}
+
+fn pollNative(descriptor i32, events i32, milliseconds i32) i32 {
+    const watched = bufferNative(8)
+    const time = bufferNative(16)
+    var result isize = 0
+    var revents i32 = 0
+    const wanted = i16.From(events) else error { return 0 }
+    // SAFETY: watched holds one struct pollfd and time one struct timespec, both freed below.
+    unsafe {
+        *pointerCast<*i32>(watched) = descriptor
+        *pointerCast<*i16>(watched + 4) = wanted
+        var limit = null<*u8>()
+        if milliseconds >= 0 {
+            const span = i64.From(milliseconds)
+            *pointerCast<*i64>(time) = span / 1000
+            *pointerCast<*i64>(time + 8) = (span % 1000) * 1000000
+            limit = time
+        }
+        result = syscall("ppoll", watched, 1, limit, 0, 8)
+        revents = i32.From(*pointerCast<*i16>(watched + 6))
+    }
+    releaseNative(watched)
+    releaseNative(time)
+    if result <= 0 return 0
+    revents
+}
+
+fn byteOf(value i32) u8 {
+    const low = u8.From(value & 255) else error { return 0 }
+    low
+}
+
+fn clamped(value i32) u8 {
+    if value < 0 return 0
+    if value > 255 return 255
+    byteOf(value)
+}
+
+fn sample(at *u8) i32 {
+    // SAFETY: the caller keeps at inside a pixel buffer it checked.
+    unsafe {
+        return i32.From(*at)
+    }
+    0
+}
+
+fn store(at *u8, value u8) void {
+    // SAFETY: the caller keeps at inside an output buffer it checked.
+    unsafe {
+        *at = value
+    }
+}
+
+fn place(base *u8, offset u64) *u8 {
+    // SAFETY: the caller keeps the offset inside the buffer.
+    unsafe {
+        return base + usize.From(offset)
+    }
+    base
+}
+
+fn toNV12Native(
+    luma *u8,
+    lumaStride u64,
+    chroma *u8,
+    chromaStride u64,
+    pix *u8,
+    stride u64,
+    width u64,
+    height u64
+) void {
+    var y u64 = 0
+    while y < height {
+        var x u64 = 0
+        while x < width {
+            const at = place(pix, y * stride + x * 4)
+            const b = sample(at)
+            const g = sample(place(at, 1))
+            const r = sample(place(at, 2))
+            store(place(luma, y * lumaStride + x), byteOf(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16))
+            x += 1
+        }
+        y += 1
+    }
+    y = 0
+    while y < height {
+        var x u64 = 0
+        while x < width {
+            var r i32 = 0
+            var g i32 = 0
+            var b i32 = 0
+            var n i32 = 0
+            var dy u64 = 0
+            while dy < 2 && y + dy < height {
+                var dx u64 = 0
+                while dx < 2 && x + dx < width {
+                    const at = place(pix, (y + dy) * stride + (x + dx) * 4)
+                    b += sample(at)
+                    g += sample(place(at, 1))
+                    r += sample(place(at, 2))
+                    n += 1
+                    dx += 1
+                }
+                dy += 1
+            }
+            r /= n
+            g /= n
+            b /= n
+            const out = place(chroma, (y / 2) * chromaStride + x)
+            store(out, byteOf(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128))
+            store(place(out, 1), byteOf(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128))
+            x += 2
+        }
+        y += 2
+    }
+}
+
+fn fromNV12Native(
+    target *u8,
+    luma *u8,
+    lumaStride u64,
+    chroma *u8,
+    chromaStride u64,
+    width u64,
+    height u64
+) void {
+    var y u64 = 0
+    while y < height {
+        var x u64 = 0
+        while x < width {
+            const c = sample(place(luma, y * lumaStride + x)) - 16
+            const at = (y / 2) * chromaStride + (x / 2) * 2
+            const u = sample(place(chroma, at)) - 128
+            const v = sample(place(chroma, at + 1)) - 128
+            const out = place(target, (y * width + x) * 4)
+            store(out, clamped((298 * c + 516 * u + 128) >> 8))
+            store(place(out, 1), clamped((298 * c - 100 * u - 208 * v + 128) >> 8))
+            store(place(out, 2), clamped((298 * c + 409 * v + 128) >> 8))
+            store(place(out, 3), 255)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn copyRowsNative(
+    target *u8,
+    targetStride u64,
+    source *u8,
+    sourceStride u64,
+    rowBytes u64,
+    rows u64
+) void {
+    var y u64 = 0
+    while y < rows {
+        // SAFETY: the caller checked both buffers hold rows rows of rowBytes at their strides.
+        unsafe {
+            copyMemory(place(target, y * targetStride), place(source, y * sourceStride), usize.From(rowBytes))
+        }
+        y += 1
+    }
+}

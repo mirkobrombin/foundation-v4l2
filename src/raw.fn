@@ -2,48 +2,6 @@ package v4l2
 
 import std.bytes
 
-extern c fn bufferNative(size u64) *u8 as v4l2_buffer
-extern c fn releaseNative(buffer *u8) void as v4l2_release
-extern c fn controlNative(
-    descriptor i32,
-    request u64,
-    arg *u8,
-    planes *u8,
-    planesSize u64
-) i32 as v4l2_control
-extern c fn pollNative(
-    descriptor i32,
-    events i32,
-    milliseconds i32
-) i32 as v4l2_poll
-extern c fn toNV12Native(
-    luma *u8,
-    lumaStride u64,
-    chroma *u8,
-    chromaStride u64,
-    pix *u8,
-    stride u64,
-    width u64,
-    height u64
-) void as v4l2_to_nv12
-extern c fn fromNV12Native(
-    target *u8,
-    luma *u8,
-    lumaStride u64,
-    chroma *u8,
-    chromaStride u64,
-    width u64,
-    height u64
-) void as v4l2_from_nv12
-extern c fn copyRowsNative(
-    target *u8,
-    targetStride u64,
-    source *u8,
-    sourceStride u64,
-    rowBytes u64,
-    rows u64
-) void as v4l2_copy_rows
-
 fn lengthOf(data bytes.Bytes) u64 {
     match data.Len() {
         Ok(found): found

@@ -1,0 +1,640 @@
+package v4l2
+
+import linux
+import std.env
+import std.fs
+import texts
+
+extern c fn errnoNative() *i32 as __errno_location
+
+struct slot {
+    offset u64
+    length u64
+    memory u64
+}
+
+struct helper {
+    vendor bool = false
+    openCall usize = 0
+    closeCall usize = 0
+    controlCall usize = 0
+    mapCall usize = 0
+    unmapCall usize = 0
+    descriptor i32 = -1
+    captureType u64 = 0
+    outputType u64 = 0
+    scratch *u8
+    arg *u8
+    planes *u8
+    maps *u8
+    stash *u8
+    counts *u8
+    event *u8
+    eventFull bool = false
+    ended bool = false
+
+    fn bind(&self) void {
+        const tegra = "/usr/lib/aarch64-linux-gnu/nvidia/"
+        var names = texts.NewList()
+        match env.Get("SINTY_V4L2_LIBRARY") {
+            Ok(found): {
+                match found {
+                    Some(value): {
+                        if value != "" {
+                            names.Append($value)
+                        }
+                    }
+                    None: {}
+                }
+            }
+            Err(error): {}
+        }
+        names.Append(tegra + "libnvv4l2.so")
+        names.Append("libv4l2.so.0")
+        var present = false
+        match fs.Exists(tegra + "libnvv4l2.so") {
+            Ok(value): {
+                present = value
+            }
+            Err(error): {}
+        }
+        if present {
+            discard linux.OpenLibraryForOthers(tegra + "libnvv4lconvert.so")
+        }
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            const library = linux.OpenLibrary(name) else error { continue }
+            const opening = library.Symbol("v4l2_open")
+            const closing = library.Symbol("v4l2_close")
+            const control = library.Symbol("v4l2_ioctl")
+            const mapping = library.Symbol("v4l2_mmap")
+            const unmapping = library.Symbol("v4l2_munmap")
+            if opening == 0 || closing == 0 || control == 0 || mapping == 0 || unmapping == 0 continue
+            self.vendor = true
+            self.openCall = opening
+            self.closeCall = closing
+            self.controlCall = control
+            self.mapCall = mapping
+            self.unmapCall = unmapping
+            return
+        }
+    }
+
+    fn lastError(self) i32 {
+        // SAFETY: __errno_location returns this thread's errno slot.
+        unsafe {
+            return *errnoNative()
+        }
+        5
+    }
+
+    fn openDevice(&self, path *u8) i32 {
+        const flags i32 = 526338
+        if self.vendor {
+            // SAFETY: openCall is v4l2_open from the bound library and path is NUL-terminated.
+            unsafe {
+                const call = pointerFromAddress<extern c fn(*u8, i32, ...) i32>(self.openCall)
+                const found = call(path, flags)
+                if found < 0 return -self.lastError()
+                return found
+            }
+        }
+        var result isize = 0
+        // SAFETY: path is NUL-terminated.
+        unsafe {
+            result = syscall("openat", -100, path, flags, 0)
+        }
+        const value = i32.From(result) else error { return -5 }
+        value
+    }
+
+    fn closeDevice(&self) void {
+        if self.descriptor < 0 return
+        if self.vendor {
+            // SAFETY: closeCall is v4l2_close from the bound library.
+            unsafe {
+                const call = pointerFromAddress<extern c fn(i32) i32>(self.closeCall)
+                discard call(self.descriptor)
+            }
+            self.descriptor = -1
+            return
+        }
+        // SAFETY: the descriptor is ours and closed once.
+        unsafe {
+            discard syscall("close", self.descriptor)
+        }
+        self.descriptor = -1
+    }
+
+    fn control(self, request u64, argument *u8) i32 {
+        if self.vendor {
+            // SAFETY: controlCall is v4l2_ioctl and argument holds what the request expects.
+            unsafe {
+                const call = pointerFromAddress<extern c fn(i32, u64, ...) i32>(self.controlCall)
+                if call(self.descriptor, request, argument) == 0 return 0
+                const code = self.lastError()
+                if code == 0 return 5
+                return code
+            }
+        }
+        var result isize = -4
+        // SAFETY: argument holds what the request expects.
+        unsafe {
+            while result == -4 {
+                result = syscall("ioctl", self.descriptor, request, argument)
+            }
+        }
+        if result >= 0 return 0
+        const code = i32.From(-result) else error { return 5 }
+        code
+    }
+
+    fn map(self, length u64, offset u64) i64 {
+        if self.vendor {
+            // SAFETY: mapCall is v4l2_mmap; a shared read-write mapping of the device.
+            unsafe {
+                const call = pointerFromAddress<extern c fn(*void, usize, i32, i32, i32, i64) *void>(self.mapCall)
+                const at = i64.From(offset) else error { return -22 }
+                const found = call(null<*void>(), usize.From(length), 3, 1, self.descriptor, at)
+                const address = pointerAddress(found)
+                if address == 18446744073709551615 return -i64.From(self.lastError())
+                const value = i64.From(address) else error { return -12 }
+                return value
+            }
+        }
+        var result isize = 0
+        // SAFETY: a shared read-write mapping of the device at the offset it gave.
+        unsafe {
+            result = syscall("mmap", 0, length, 3, 1, self.descriptor, offset)
+        }
+        const value = i64.From(result)
+        value
+    }
+
+    fn unmap(self, memory u64, length u64) void {
+        if self.vendor {
+            // SAFETY: unmapCall is v4l2_munmap of a mapping this helper made.
+            unsafe {
+                const call = pointerFromAddress<extern c fn(*void, usize) i32>(self.unmapCall)
+                discard call(pointerFromAddress<*void>(usize.From(memory)), usize.From(length))
+            }
+            return
+        }
+        // SAFETY: the mapping was made by this helper.
+        unsafe {
+            discard syscall("munmap", memory, length)
+        }
+    }
+
+    fn readExact(&self, target *u8, count u64) bool {
+        var done u64 = 0
+        while done < count {
+            var result isize = 0
+            // SAFETY: target has room for count bytes.
+            unsafe {
+                result = syscall("read", 0, place(target, done), count - done)
+            }
+            if result == -4 continue
+            if result <= 0 {
+                self.ended = true
+                return false
+            }
+            done += counted(result)
+        }
+        true
+    }
+
+    fn writeExact(&self, source *u8, count u64) bool {
+        var done u64 = 0
+        while done < count {
+            var result isize = 0
+            // SAFETY: source holds count bytes.
+            unsafe {
+                result = syscall("write", 1, place(source, done), count - done)
+            }
+            if result == -4 continue
+            if result <= 0 {
+                self.ended = true
+                return false
+            }
+            done += counted(result)
+        }
+        true
+    }
+
+    fn get32(&self) u32 {
+        if !self.readExact(self.scratch, 4) return 0
+        word(self.scratch, 0)
+    }
+
+    fn put32(&self, value u32) void {
+        setWord(self.scratch, 0, value)
+        discard self.writeExact(self.scratch, 4)
+    }
+
+    fn slotAt(self, index u64) *u8 {
+        place(self.maps, index * 24)
+    }
+
+    fn findMap(self, offset u64) u64 {
+        var index u64 = 0
+        while index < 256 {
+            const entry = self.slotAt(index)
+            if long(entry, 16) != 0 && long(entry, 0) == offset return index
+            index += 1
+        }
+        256
+    }
+
+    fn dropMap(&self, offset u64) void {
+        const found = self.findMap(offset)
+        if found == 256 return
+        const entry = self.slotAt(found)
+        self.unmap(long(entry, 16), long(entry, 8))
+        setLong(entry, 16, 0)
+    }
+
+    fn stashAt(self, kind u64) *u8 {
+        place(self.stash, (kind & 15) * 608)
+    }
+
+    fn tryDequeue(&self, kind u64) bool {
+        const entry = self.stashAt(kind)
+        if long(entry, 0) != 0 return true
+        const buffer = place(entry, 8)
+        const planes = place(entry, 96)
+        clear(buffer, 88)
+        setWord(buffer, 4, narrow(kind))
+        setWord(buffer, 60, 1)
+        if multiPlane(kind) {
+            clear(planes, 512)
+            setLong(buffer, 64, addressOf(planes))
+            const count = word(self.counts, (kind & 15) * 4)
+            setWord(buffer, 72, count if count != 0 else 1)
+        }
+        if self.control(dequeueRequest(), buffer) != 0 return false
+        setLong(entry, 0, 1)
+        true
+    }
+
+    fn tryEvent(&self) bool {
+        if self.eventFull return true
+        clear(self.event, 136)
+        if self.control(dequeueEvent(), self.event) != 0 return false
+        self.eventFull = true
+        true
+    }
+
+    fn poll(&self, events u32, milliseconds u64) u32 {
+        const wait = milliseconds
+        const deadline = linux.MonotonicMicroseconds() + wait * 1000
+        while true {
+            var ready u32 = 0
+            if (events & 1) != 0 && self.captureType != 0 && self.tryDequeue(self.captureType) {
+                ready = ready | 1
+            }
+            if (events & 4) != 0 && self.outputType != 0 && self.tryDequeue(self.outputType) {
+                ready = ready | 4
+            }
+            if (events & 2) != 0 && self.tryEvent() {
+                ready = ready | 2
+            }
+            if ready != 0 || linux.MonotonicMicroseconds() >= deadline return ready
+            linux.Pause(1)
+        }
+        0
+    }
+
+    fn request(&self, code u64, size u64, planeBytes u64) i32 {
+        if code == dequeueEvent() && self.eventFull && size >= 136 {
+            copy(self.arg, self.event, 136)
+            self.eventFull = false
+            return 0
+        }
+        if bufferRequest(code) && size >= 88 {
+            const kind = u64.From(word(self.arg, 4))
+            if multiPlane(kind) {
+                setLong(self.arg, 64, addressOf(self.planes))
+                var count = u64.From(word(self.arg, 72))
+                if count * 64 > planeBytes {
+                    count = planeBytes / 64
+                    setWord(self.arg, 72, narrow(count))
+                }
+                if code != dequeueRequest() && count != 0 {
+                    setWord(self.counts, (kind & 15) * 4, narrow(count))
+                }
+            }
+            const entry = self.stashAt(kind)
+            if code == dequeueRequest() && long(entry, 0) != 0 {
+                const kept = long(self.arg, 64)
+                copy(self.arg, place(entry, 8), 88)
+                if multiPlane(kind) {
+                    const count = u64.From(word(place(entry, 8), 72))
+                    copy(self.planes, place(entry, 96), count * 64)
+                    setLong(self.arg, 64, kept)
+                }
+                setLong(entry, 0, 0)
+                return 0
+            }
+        }
+        if code == requestBuffers() && size >= 20 {
+            const kind = u64.From(word(self.arg, 4))
+            if outputKind(kind) {
+                self.outputType = kind
+            } else {
+                self.captureType = kind
+            }
+            setLong(self.stashAt(kind), 0, 0)
+        }
+        if code == streamOff() && size >= 4 {
+            setLong(self.stashAt(u64.From(word(self.arg, 0))), 0, 0)
+        }
+        self.control(code, self.arg)
+    }
+
+    fn serveOpen(&self) void {
+        const size = u64.From(self.get32())
+        if self.ended || size >= 4096 {
+            self.ended = true
+            return
+        }
+        if !self.readExact(self.arg, size) return
+        setByte(self.arg, size, 0)
+        const found = self.openDevice(self.arg)
+        if found < 0 {
+            self.put32(failure(i64.From(found)))
+            return
+        }
+        self.descriptor = found
+        self.put32(0)
+    }
+
+    fn serveControl(&self) void {
+        if !self.readExact(self.scratch, 8) return
+        const code = long(self.scratch, 0)
+        const size = u64.From(self.get32())
+        if self.ended || size > 4096 {
+            self.ended = true
+            return
+        }
+        if !self.readExact(self.arg, size) return
+        const planeBytes = u64.From(self.get32())
+        if self.ended || planeBytes > 512 {
+            self.ended = true
+            return
+        }
+        if !self.readExact(self.planes, planeBytes) return
+        const code32 = self.request(code, size, planeBytes)
+        self.put32(failure(-i64.From(code32)))
+        if !self.writeExact(self.arg, size) return
+        discard self.writeExact(self.planes, planeBytes)
+    }
+
+    fn serveMap(&self) void {
+        const offset = u64.From(self.get32())
+        const length = u64.From(self.get32())
+        if self.ended return
+        self.dropMap(offset)
+        var free u64 = 256
+        var index u64 = 0
+        while index < 256 && free == 256 {
+            if long(self.slotAt(index), 16) == 0 {
+                free = index
+            }
+            index += 1
+        }
+        if free == 256 {
+            self.put32(12)
+            return
+        }
+        const found = self.map(length, offset)
+        if found < 0 {
+            self.put32(failure(found))
+            return
+        }
+        const entry = self.slotAt(free)
+        setLong(entry, 0, offset)
+        setLong(entry, 8, length)
+        setLong(entry, 16, unsignedOf(found))
+        self.put32(0)
+    }
+
+    fn serveWrite(&self) void {
+        const offset = u64.From(self.get32())
+        var size = u64.From(self.get32())
+        if self.ended return
+        const found = self.findMap(offset)
+        if found < 256 {
+            const entry = self.slotAt(found)
+            if size <= long(entry, 8) {
+                if !self.readExact(pointerAt(long(entry, 16)), size) return
+                self.put32(0)
+                return
+            }
+        }
+        while size > 0 {
+            const part = size if size < 4096 else 4096
+            if !self.readExact(self.arg, part) return
+            size -= part
+        }
+        self.put32(22)
+    }
+
+    fn serveRead(&self) void {
+        const offset = u64.From(self.get32())
+        const size = u64.From(self.get32())
+        if self.ended return
+        const found = self.findMap(offset)
+        if found == 256 {
+            self.put32(22)
+            return
+        }
+        const entry = self.slotAt(found)
+        if size > long(entry, 8) {
+            self.put32(22)
+            return
+        }
+        self.put32(0)
+        discard self.writeExact(pointerAt(long(entry, 16)), size)
+    }
+
+    fn serveClose(&self) void {
+        var index u64 = 0
+        while index < 256 {
+            const entry = self.slotAt(index)
+            if long(entry, 16) != 0 {
+                self.dropMap(long(entry, 0))
+            }
+            index += 1
+        }
+        self.closeDevice()
+        self.put32(0)
+        self.ended = true
+    }
+
+    fn serve(&self) void {
+        while !self.ended {
+            const operation = self.get32()
+            if self.ended return
+            if operation == 1 {
+                self.serveOpen()
+                continue
+            }
+            if operation == 2 {
+                self.serveControl()
+                continue
+            }
+            if operation == 3 {
+                self.serveMap()
+                continue
+            }
+            if operation == 4 {
+                self.serveWrite()
+                continue
+            }
+            if operation == 5 {
+                self.serveRead()
+                continue
+            }
+            if operation == 6 {
+                const events = self.get32()
+                const wait = self.get32()
+                if self.ended return
+                self.put32(self.poll(events, u64.From(wait)))
+                continue
+            }
+            if operation == 7 {
+                self.serveClose()
+                return
+            }
+            if operation == 8 {
+                self.dropMap(u64.From(self.get32()))
+                self.put32(0)
+                continue
+            }
+            self.ended = true
+        }
+    }
+}
+
+// Serves the codec calls of another process over standard input and
+// output, through a vendor V4L2 library when one is installed, so a
+// process that cannot load that library still reaches the codec behind it.
+// Returns when the other side closes the device or the pipe.
+fn ServeHelper() i32 {
+    var serving = helper {
+        scratch = bufferNative(16)
+        arg = bufferNative(4096)
+        planes = bufferNative(512)
+        maps = bufferNative(256 * 24)
+        stash = bufferNative(16 * 608)
+        counts = bufferNative(64)
+        event = bufferNative(136)
+    }
+    serving.bind()
+    serving.serve()
+    serving.closeDevice()
+    0
+}
+
+fn bufferRequest(code u64) bool {
+    code == queueRequest() || code == dequeueRequest() || code == queryBuffer() || code == 3227014749
+}
+
+fn multiPlane(kind u64) bool {
+    kind == 9 || kind == 10
+}
+
+fn outputKind(kind u64) bool {
+    kind == 2 || kind == 10 || kind == 3 || kind == 8 || kind == 5 || kind == 7 || kind == 12 || kind == 14
+}
+
+fn pointerAt(address u64) *u8 {
+    // SAFETY: the address is a mapping or buffer this helper made.
+    unsafe {
+        return pointerFromAddress<*u8>(usize.From(address))
+    }
+    panic("unsafe blocks run")
+}
+
+fn addressOf(memory *u8) u64 {
+    u64.From(pointerAddress(memory))
+}
+
+fn word(memory *u8, offset u64) u32 {
+    // SAFETY: the caller keeps the four bytes inside the buffer; buffers are malloc aligned.
+    unsafe {
+        return *pointerCast<*u32>(place(memory, offset))
+    }
+    0
+}
+
+fn setWord(memory *u8, offset u64, value u32) void {
+    // SAFETY: the caller keeps the four bytes inside the buffer.
+    unsafe {
+        *pointerCast<*u32>(place(memory, offset)) = value
+    }
+}
+
+fn long(memory *u8, offset u64) u64 {
+    // SAFETY: the caller keeps the eight bytes inside the buffer and aligned.
+    unsafe {
+        return *pointerCast<*u64>(place(memory, offset))
+    }
+    0
+}
+
+fn setLong(memory *u8, offset u64, value u64) void {
+    // SAFETY: the caller keeps the eight bytes inside the buffer and aligned.
+    unsafe {
+        *pointerCast<*u64>(place(memory, offset)) = value
+    }
+}
+
+fn setByte(memory *u8, offset u64, value u8) void {
+    store(place(memory, offset), value)
+}
+
+fn clear(memory *u8, size u64) void {
+    // SAFETY: the caller keeps size bytes inside the buffer.
+    unsafe {
+        setMemory(memory, 0, usize.From(size))
+    }
+}
+
+fn copy(target *u8, source *u8, size u64) void {
+    // SAFETY: the caller keeps size bytes inside both buffers, which do not overlap.
+    unsafe {
+        copyMemory(target, source, usize.From(size))
+    }
+}
+
+fn counted(value isize) u64 {
+    const result = u64.From(value) else error {
+        return 0
+    }
+    result
+}
+
+fn narrow(value u64) u32 {
+    const result = u32.From(value) else error {
+        return 0
+    }
+    result
+}
+
+fn failure(value i64) u32 {
+    const result = u32.From(-value) else error {
+        return 5
+    }
+    result
+}
+
+fn unsignedOf(value i64) u64 {
+    const result = u64.From(value) else error {
+        return 0
+    }
+    result
+}

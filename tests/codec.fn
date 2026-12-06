@@ -157,10 +157,20 @@ fn roundTrip(dir String, mplane bool, raw String) u64 {
     var round u64 = 0
     while round < 5 {
         const source = picture(w, h, round * 7)
+        if round == 3 {
+            match encoder.ForceKeyFrame() {
+                Ok: {}
+                Err(reason): panic(reason)
+            }
+        }
         const coded = encoder.Encode(source, w * 4) else reason {
             panic(reason)
         }
         expect(lengthOf(coded) > 0 && lengthOf(coded) < w * h * 4)
+        const marker = coded.At(1) else {
+            panic("no coded bytes")
+        }
+        expect((marker == 75) == (round == 3))
         const frame = decoder.Decode(coded) else reason {
             panic(reason)
         }

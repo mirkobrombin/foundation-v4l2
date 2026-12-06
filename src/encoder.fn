@@ -79,6 +79,20 @@ struct Encoder {
         self.device.captureLine.Pix.Format
     }
 
+    // Asks for a key frame next, as a viewer that lost a picture does.
+    fn ForceKeyFrame(&self) Result<void, String> {
+        var value = newRecord(8)
+        value.Put32(0, forceKeyFrame())
+        value.Put32(4, 1)
+        const done = self.device.control(
+            setControl(),
+            value.Finish(),
+            bytes.FromText("")
+        )
+        if done.Code != 0 return .Err(Problem(done.Code))
+        .Ok
+    }
+
     // Encodes one picture, blue first, rows `stride` bytes apart, and
     // returns the coded frame, or nothing while the codec holds it back.
     fn Encode(

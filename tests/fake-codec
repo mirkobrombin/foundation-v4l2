@@ -15,7 +15,7 @@ OPEN, IOCTL, MMAP, WRITE, READ, POLL, CLOSE, UNMAP = range(1, 9)
 QUERYCAP, ENUM_FMT, G_FMT, S_FMT = 0x80685600, 0xC0405602, 0xC0D05604, 0xC0D05605
 REQBUFS, QUERYBUF, QBUF, DQBUF = 0xC0145608, 0xC0585609, 0xC058560F, 0xC0585611
 STREAMON, STREAMOFF, DQEVENT, SUBSCRIBE = 0x40045612, 0x40045613, 0x80885659, 0x4020565A
-S_SELECTION = 0xC040565F
+S_SELECTION, S_CTRL, FORCE_KEY_FRAME = 0xC040565F, 0xC008561C, 0x009909E5
 EAGAIN, EINVAL, ENOENT = 11, 22, 2
 CODED = struct.unpack("<I", b"FWHT")[0]
 
@@ -127,6 +127,7 @@ class Device:
         self.pending = []
         self.source = None
         self.memory = {}
+        self.key = False
 
     def formats(self, kind):
         coded = [CODED]
@@ -316,7 +317,9 @@ class Device:
                 if not free:
                     return
                 w, h, pix = self.picture(b, out.fmt)
-                coded = struct.pack("<4sII", b"FAKE", w, h) + zlib.compress(bytes(pix))
+                magic = b"FKEY" if self.key else b"FAKE"
+                self.key = False
+                coded = struct.pack("<4sII", magic, w, h) + zlib.compress(bytes(pix))
                 c = free[0]
                 if len(coded) > len(c["planes"][0]):
                     sys.exit(2)
@@ -374,6 +377,11 @@ class Device:
             return 0
         if req in (G_FMT, S_FMT):
             return self.set_format(arg, req == G_FMT)
+        if req == S_CTRL:
+            if not self.encoder or u32(arg, 0) != FORCE_KEY_FRAME:
+                return EINVAL
+            self.key = True
+            return 0
         if req == S_SELECTION:
             self.crop = (u32(arg, 20), u32(arg, 24))
             return 0

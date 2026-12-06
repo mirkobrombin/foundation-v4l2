@@ -41,6 +41,14 @@ fn dequeueRequest() u64 {
     3227014673
 }
 
+fn setControl() u64 {
+    3221771804
+}
+
+fn forceKeyFrame() u64 {
+    10029541
+}
+
 fn streamOn() u64 {
     1074026002
 }

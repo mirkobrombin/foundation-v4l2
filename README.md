@@ -9,7 +9,8 @@ frames and gives back pixels; the device is opened, its buffers mapped and its q
   test codec. A codec counts only when it takes or gives NV12, two-plane NV12 or XR24.
 - `NewEncoder` feeds an encoder in the first of those raw formats it takes, `NewEncoderFor` in a
   given one. `Encode` returns the coded frame of one picture, or nothing while the codec holds it
-  back. A codec that pads the picture is told to crop it.
+  back. A codec that pads the picture is told to crop it. `ForceKeyFrame` makes the next frame a
+  key frame.
 - `NewDecoder` opens a decoder; `Decode` takes one coded frame and returns a picture, or nothing
   while the codec has none ready. The capture queue is set up when the codec reports the size of
   the stream, and again whenever it changes.
